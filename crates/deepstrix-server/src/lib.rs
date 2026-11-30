@@ -13,6 +13,7 @@ pub mod multistream;
 pub mod ms_dspark;
 pub mod expert_stats;
 pub mod openai;
+pub mod power;
 pub mod prompt;
 pub mod prompt_v41;
 mod prompt_v41_templates;

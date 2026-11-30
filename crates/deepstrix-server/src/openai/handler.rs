@@ -186,6 +186,8 @@ pub async fn chat_completions(
     // raised below. Taking the rejection lets `ApiError` attach the real cause.
     payload: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ApiError> {
+    // Earliest point a request is known: the host leaves low power while it is tokenized and queued.
+    crate::power::busy();
     let Json(req) = payload.map_err(ApiError::from_json_rejection)?;
     // What the CLIENT actually asked for. Without this an empty-content report
     // cannot be told apart from a too-small budget: "Empty LLM response" is the

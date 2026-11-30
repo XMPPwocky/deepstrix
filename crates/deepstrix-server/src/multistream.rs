@@ -435,7 +435,18 @@ pub fn worker_loop_ms(mut state: WorkerState, rx: &mut mpsc::Receiver<EngineRequ
                 }
             }
         }
+        // Host power profile: released only when the engine blocks with nothing queued (async saves drained,
+        // heap trimmed above); held, and refreshed, on every pass with work. A request that arrives while
+        // we block was already announced by its HTTP handler.
+        if idle {
+            crate::power::idle();
+        } else {
+            crate::power::busy();
+        }
         let msg = if idle { rx.blocking_recv() } else { match rx.try_recv() { Ok(m) => Some(m), Err(_) => None } };
+        if idle && msg.is_some() {
+            crate::power::busy();
+        }
         match msg {
             Some(EngineRequest::Generate { req, tx, session_id, cancel }) => {
                 sched.enqueue(req, tx, session_id, cancel);

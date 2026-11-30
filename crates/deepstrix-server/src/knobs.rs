@@ -16,6 +16,10 @@ v4flash_kernels::knobs! {
     /// Default off: it is served without them and a warning names them (client
     /// presets send `top_k: 40` / `repetition_penalty: 1.1` on every request).
     pub static API_STRICT = Knob::flag("V41_API_STRICT", false);
+    // ---- host power profile (static)
+    /// `V41_POWER_SIGNAL` (default on): tell `deepstrix-powerd` when the hub is busy / idle (`power.rs`); without a
+    /// daemon on `/run/deepstrix-power/sock` it does nothing.
+    pub static POWER_SIGNAL = Knob::flag("V41_POWER_SIGNAL", true);
     // ---- multistream: scheduler and arena (static)
     /// `V41_MULTISTREAM` (`1|on`): the multistream scheduler.
     pub static MULTISTREAM = Knob::flag("V41_MULTISTREAM", false);
