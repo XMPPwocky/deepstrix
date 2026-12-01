@@ -1083,6 +1083,14 @@ crate::knobs! {
     /// (same bytes: bit-identical). Against the E100's ~1 Hz ~100 ms read pauses (10-14 decode-spike analysis);
     /// suggested 15 (normal reads are well under it). At most `hedge::MAX_HEDGES_IN_FLIGHT` hedges outstanding.
     pub static EXPERT_HEDGE_MS = Knob::int("V41_EXPERT_HEDGE_MS", 0, 0, 10_000).live().hook(expert_hedge_hook);
+    /// `V41_B1_MIRROR_FRAC` (live; no effect while unset): the HUB's share of each striped expert weight read that goes
+    /// to the mirror drive, pushed into `v4flash_core::hf_v41::set_expert_mirror_frac` by its hook. The start-up value
+    /// stays the env seed `V41_EXPERT_MIRROR_FRAC` (0.4 in production since 10-13); this knob only overrides it, so
+    /// the split can be tuned on live paging without a restart. Removing the line keeps the last pushed value until
+    /// the next restart. Not for box 2: its daemon has its own live `mirror_frac`.
+    /// (11-30, 420 s of live paging at 0.4: the E100 ran 2.2-3.2 GB/s with 30-110 requests in flight at 2.5 ms each
+    /// while the mirror served its share at ~1 ms with an empty queue -- every read waited on its E100 part.)
+    pub static B1_MIRROR_FRAC = Knob::real("V41_B1_MIRROR_FRAC", 0.4, 0.0, 1.0).live().hook(b1_mirror_frac_hook);
     /// `V41_B1_PROTECT_OWNED` (default off; live, read per prefill miss / prefetch admission / long-job split): box 1's
     /// OWNED experts (`hot_set::box1_owns`) stay resident through prefill. A PREFILL row's `ensure` miss claims a slot
     /// skipping owned slots (as the late join), plain LRU only when nothing else is evictable; an admitted prefetch
@@ -1094,6 +1102,13 @@ crate::knobs! {
     /// goes on a LOW-priority rewarm queue for the background prefetcher, drained with what each decode step's
     /// `V41_B1_HOT_PREWARM_STEP` budget leaves after the hot-set newcomers; ownership is re-checked at take time.
     pub static B1_REWARM_AFTER_PREFILL = Knob::flag("V41_B1_REWARM_AFTER_PREFILL", false).live();
+}
+
+/// Pushes a SET `V41_B1_MIRROR_FRAC` into the core read path; unset leaves the reader's value alone.
+fn b1_mirror_frac_hook(k: &Knob) {
+    if k.source() != Source::Default {
+        v4flash_core::hf_v41::set_expert_mirror_frac(k.f64() as f32);
+    }
 }
 
 /// Pushes `V41_EXPERT_HEDGE_MS` into the core read path (it cannot read this crate's knobs).
