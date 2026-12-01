@@ -1488,7 +1488,7 @@ impl Sched {
         // keeps the mode it started with.
         // Vision: run the tower now (dGPU, between steps) so the chunk inputs
         // can splice the aligned rows in at the image positions.
-        let vl = match encode_request_images(state, &p.req) {
+        let vl = match encode_request_images(state, &p.req, pos0 as usize) {
             Ok(v) => v,
             Err(e) => return Err((p, kv, e)),
         };

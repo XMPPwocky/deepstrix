@@ -2412,7 +2412,7 @@ pub(crate) fn handle_generate_stream(
     // re-run the ViT: `encode_request_images` memoises the aligner rows
     // by content hash (`WorkerState::vit_rows`), so a replayed image
     // costs only the host-side `place_rows` scatter.
-    let vl = encode_request_images(state, &req)?;
+    let vl = encode_request_images(state, &req, 0)?;
 
     // KV-cache reuse decision. There are three cases:
     //   1. No live session, or new request diverges from live mid-prefix:
@@ -5221,12 +5221,22 @@ impl EncodedImages {
 }
 
 /// How many `Tower::encode_rows` results `WorkerState::vit_rows` keeps.
-/// Four covers a conversation carrying a handful of images without
-/// holding more than ~25 MiB of host RAM.
-const VIT_ROW_CACHE_MAX: usize = 4;
+/// ~6 MiB of host RAM each. The cache is an LRU and a request looks its images
+/// up in prompt order, so a request with MORE images than entries misses on
+/// every one, every turn (2026-11-30: 4 entries, 7-image conversations, 184
+/// misses to 73 hits, ~860 ms each on the engine thread before prefill).
+/// Images inside a restored prefix are no longer looked up at all
+/// (`encode_request_images`'s `from`); this covers the rest.
+const VIT_ROW_CACHE_MAX: usize = 16;
 
-/// Run the ViT + aligner for every image in `req`. No-op (and no tower
-/// required) for text-only requests.
+/// Run the ViT + aligner for every image in `req` whose block reaches token
+/// index `from` or later. No-op (and no tower required) for text-only requests.
+///
+/// `from` is the first token the caller will prefill (the restored prefix's
+/// length, 0 when unknown). Tower rows are only ever read as layer-0 inputs of
+/// prefilled tokens (`EncodedImages::row_at`), and a block wholly inside a
+/// restored prefix is already in the KV state, so it is not encoded; the
+/// restore has checked its content hash (`byte_aligned_lcp_vl`).
 ///
 /// DEVICE DISCIPLINE: `Tower::encode_rows` sets the iGPU current on this
 /// thread and leaves it there. Every text path below assumes the dGPU is
@@ -5241,11 +5251,15 @@ const VIT_ROW_CACHE_MAX: usize = 4;
 pub(crate) fn encode_request_images(
     state: &mut WorkerState,
     req: &GenerateReq,
+    from: usize,
 ) -> eyre::Result<EncodedImages> {
-    if req.images.is_empty() {
-        return Ok(EncodedImages::default());
+    if req.images.iter().all(|img| img.block_end() <= from) {
+        if !req.images.is_empty() {
+            tracing::info!(images = req.images.len(), from, "all images are inside the restored prefix; none encoded");
+        }
+        return Ok(EncodedImages { blocks: Vec::new(), spans: req.image_spans.clone() });
     }
-    let r = encode_request_images_inner(state, req);
+    let r = encode_request_images_inner(state, req, from);
     state.engine.invalidate_device_cache();
     match (r, state.dgpu.set_current()) {
         (Ok(v), Ok(())) => Ok(v),
@@ -5261,6 +5275,7 @@ pub(crate) fn encode_request_images(
 fn encode_request_images_inner(
     state: &mut WorkerState,
     req: &GenerateReq,
+    from: usize,
 ) -> eyre::Result<EncodedImages> {
     if req.images.len() != req.image_spans.len() {
         return Err(eyre!(
@@ -5276,6 +5291,9 @@ fn encode_request_images_inner(
     }
     let mut blocks = Vec::with_capacity(req.images.len());
     for (k, img) in req.images.iter().enumerate() {
+        if img.block_end() <= from {
+            continue;
+        }
         let t0 = std::time::Instant::now();
         let hash = img.image.content_hash;
         // ViT rows depend only on the normalised pixels, so the memo key
