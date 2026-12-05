@@ -122,6 +122,9 @@ pub static HUB_STEP: Kind = Kind {
         "sub_predicted_miss", "sub_reads_avoided", "sub_picks_swapped", "sub_blocked", "sub_plan_failed", "sub_admits_queued", "sub_incoming_covered",
         // admissions the TinyLFU gate refused (`b2_mirror::admit_passes`, V41_SUB_ADMIT_GATE)
         "sub_admits_gated",
+        // the gate in detail (`b2_mirror::take_admit_gate_stats`): distinct experts refused, those refused in an
+        // earlier step within the window too, admissions below the bar by weight / by second chance, the watermark
+        "sub_gated_distinct", "sub_gated_repeat", "sub_admits_weight", "sub_admits_second", "sub_gate_bar",
         // pinning (b2_mirror::take_pin_stats; NaN when `V41_B2_PIN` is off):
         // SURPRISES = sent picks the mirror held that box 2 paged anyway (must
         // be 0), held picks sent, release words queued, box 2's pinned count

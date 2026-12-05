@@ -735,6 +735,19 @@ crate::knobs! {
     /// UNCAPTURED (after `g.router_matvec`'s graph ends), so the scalar argument follows the
     /// knob. Owner 10-07: protect 1 -> 2 under k1 (the hints cover ranks 1-2), per-turn A/B.
     pub static SUB_PROTECT = Knob::int("V41_SUB_PROTECT", 2, 0, 6).live();
+    /// `V41_SUB_ADMIT_FRAC` (default 1, 0..=1; live; needs `V41_SUB_ADMIT_GATE`): the admission gate's bar as a
+    /// fraction of the release watermark (`PinLedger::admission_decide`). 1 = the gate as before, 0 = open.
+    pub static SUB_ADMIT_FRAC = Knob::real("V41_SUB_ADMIT_FRAC", 1.0, 0.0, 1.0).live();
+    /// `V41_SUB_ADMIT_WEIGHT` (default 0 = off, 0..=1; live): a box-2 want the cache prior displaced whose routing
+    /// weight is at least this is admitted in the background even below the gate's bar: a heavy swap moves the most
+    /// of the row's output. The weight is on the scale of the row's final weights (sum 1, uniform = 1/6) and is a
+    /// LOWER bound: the heaviest experts the prior brought in, paired in rank order (every displaced pick outscores
+    /// every one brought in, by less than lambda x the row's score range). Mode 2: the pick's own weight.
+    pub static SUB_ADMIT_WEIGHT = Knob::real("V41_SUB_ADMIT_WEIGHT", 0.0, 0.0, 1.0).live();
+    /// `V41_SUB_ADMIT_SECOND` (default 0 = off, decode steps, 0..=4096; live): second chance -- a displaced want
+    /// the gate refused in an earlier step at most this many steps ago is admitted below the bar, so one expert
+    /// is not swapped away over and over through a stretch that keeps asking for it.
+    pub static SUB_ADMIT_SECOND = Knob::int("V41_SUB_ADMIT_SECOND", 0, 0, 4096).live();
     /// `V41_B2_PIN_PREFILL_BAND` (default 2048): `b2_mirror::pin_prefill_band`.
     /// Live; `V41_B2_PIN_PREFILL_BAND_FILE` still works.
     pub static B2_PIN_PREFILL_BAND = Knob::int("V41_B2_PIN_PREFILL_BAND", 2048, 0, u32::MAX as u64).legacy("V41_B2_PIN_PREFILL_BAND_FILE");

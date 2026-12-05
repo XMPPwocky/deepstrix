@@ -11303,6 +11303,16 @@ impl HeterogeneousEngine {
                         let gone: Vec<i32> = prow.iter().copied().filter(|e| !brow.contains(e)).collect();
                         let added: Vec<i32> = brow.iter().copied().filter(|e| !prow.contains(e)).collect();
                         slots += gone.len() as u32;
+                        // `V41_SUB_ADMIT_WEIGHT`: a displaced pick's routing weight is not read back; every
+                        // displaced pick outscores every expert the prior brought in, so the brought-in weights,
+                        // heaviest first against `gone` in rank order, bound it from below (within lambda x range).
+                        let mut added_w: Vec<f32> = Vec::new();
+                        if !gone.is_empty() && !dry && crate::knobs::SUB_ADMIT_WEIGHT.f64() > 0.0 {
+                            let ew = ew_pre.as_deref().expect("router weights are read back with the picks");
+                            assert_eq!(ew.len(), sel_host.len(), "router weights readback is not [rows, n_used]");
+                            added_w = added.iter().map(|t| ew[r * cs_n_used + brow.iter().position(|x| x == t).expect("added is from brow")]).collect();
+                            added_w.sort_by(|a, b| b.total_cmp(a));
+                        }
                         if trace_on && !gone.is_empty() {
                             // `O <layer> <b> <row> <ids>`: the router's own picks for a
                             // row the prior changed (P lines show what ran).
@@ -11323,15 +11333,16 @@ impl HeterogeneousEngine {
                             // or the admission gate says it would not outlast the
                             // next release (`b2_mirror::admit_passes`).
                             let rank_w = prow.iter().position(|&x| x == f).map_or(1, |p| (cs_n_used - p) as u32);
+                            let est_w = added_w.get(k).copied().unwrap_or(0.0);
                             if deferring && !dry && super::b2_mirror::admit_on() && box2_missing(f) && !boosted.contains(&f) {
                                 // Gated at the flush, for a kept row only.
-                                super::b2_mirror::defer_admit(defer_pos[r], layer as u32, f as u32, rank_w);
+                                super::b2_mirror::defer_admit(defer_pos[r], layer as u32, f as u32, rank_w, est_w);
                             } else if !deferring
                                 && !dry
                                 && super::b2_mirror::admit_on()
                                 && box2_missing(f)
                                 && !boosted.contains(&f)
-                                && super::b2_mirror::admit_passes(layer as u32, f as u32, rank_w)
+                                && super::b2_mirror::admit_passes(layer as u32, f as u32, rank_w, est_w)
                             {
                                 let w = ((layer as u32) << 16) | f as u32;
                                 if !admit.contains(&w) {
@@ -11419,7 +11430,7 @@ impl HeterogeneousEngine {
                             if super::b2_mirror::admit_on()
                                 && (0..N_EXPERT as i32).contains(&f)
                                 && super::expert_pager::partition_box2(layer, f as u32)
-                                && super::b2_mirror::admit_passes(layer as u32, f as u32, (cs_n_used - i % cs_n_used) as u32)
+                                && super::b2_mirror::admit_passes(layer as u32, f as u32, (cs_n_used - i % cs_n_used) as u32, ew_pre.as_ref().map_or(0.0, |w| w[i]))
                             {
                                 let w = ((layer as u32) << 16) | f as u32;
                                 if !admit.contains(&w) {

@@ -2649,6 +2649,12 @@ impl Sched {
                         ev.insert(k.into(), v as f64);
                     }
                 }
+                let (gd, gr, ar, a2, bar) = v4flash_kernels::het::b2_mirror::take_admit_gate_stats();
+                if ev_on {
+                    for (k, v) in [("sub_gated_distinct", gd), ("sub_gated_repeat", gr), ("sub_admits_weight", ar), ("sub_admits_second", a2), ("sub_gate_bar", bar as u64)] {
+                        ev.insert(k.into(), v as f64);
+                    }
+                }
                 for (name, v) in [("sub.predicted_miss", p as f64), ("sub.reads_avoided", av as f64), ("sub.picks_swapped", sw as f64), ("sub.blocked", bl as f64), ("sub.plan_failed", fl as f64), ("sub.admits_queued", ad as f64), ("sub.incoming_covered", inc as f64), ("sub.admits_gated", gated as f64)] {
                     let e = acc.stages.entry(("host", name)).or_insert((0.0, 0));
                     e.0 += v; e.1 += 1;
