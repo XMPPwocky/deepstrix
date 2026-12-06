@@ -468,11 +468,46 @@ pub const MOE_WMMA_DOWN_MIN_ROWS: u32 = 128;
 /// at b = 1..8 incl. 1-member groups). 2026-09-26 sweep (A_moe_smallb/
 /// dn2_member_outer, gfx1151, cold weights): kernel 178 -> 142 us at b = 4, chain
 /// x1.085 (b=4) / x1.05 (b=2) / x1.08 (b=8). Measured only up to 8 rows, so
-/// larger passes keep kwide2 (or the WMMA arm below).
+/// larger passes keep kwide2 (or the WMMA arm below). PRECEDENCE: a set
+/// `V41_MOE_DOWN_DN3` ([`moe_down_dn3_for`]) is checked FIRST and wins at these
+/// sizes whatever this knob says -- `V41_MOE_DOWN_DN2=0` alone does not turn dn3 off.
 pub fn moe_down_dn2_for(rows: u32) -> bool {
     static D: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("V41_MOE_DOWN_DN2").as_deref() != Ok("0"));
     *D && (1..=MOE_DOWN_DN2_MAX_ROWS).contains(&rows)
+}
+
+/// `V41_MOE_DOWN_DN3` value -> dn3 geometry: `1` = [`crate::mxfp4::DN3_DEFAULT`]
+/// (dn3q: persistent, dynamic wave-tile queue, LDS-staged), `static` =
+/// [`crate::mxfp4::DN3_STATIC`] (dn3l: persistent, static tile walk), `grid` =
+/// [`crate::mxfp4::DN3_GRID`] (dn3_r4: 2-D grid); anything else (incl. unset) = off.
+pub fn moe_down_dn3_parse(v: Option<&str>) -> Option<crate::mxfp4::Dn3Geom> {
+    match v {
+        Some("1") => Some(crate::mxfp4::DN3_DEFAULT),
+        Some("static") => Some(crate::mxfp4::DN3_STATIC),
+        Some("grid") => Some(crate::mxfp4::DN3_GRID),
+        _ => None,
+    }
+}
+
+/// `V41_MOE_DOWN_DN3` (default OFF; `1`, `static` or `grid`, read once at the first
+/// MoE down): a batched MXFP4 down pass of `rows <= 8` (hub decode lanes, box-2
+/// decode requests) runs the decode kernel dn3 (`mxfp4_matvec_par_by_expert_dn3*`,
+/// kernels/mxfp4_matvec.hip) instead of dn2: same contract, BIT-IDENTICAL partials
+/// (tests/mxfp4_down_dn3.rs). This arm is checked BEFORE dn2's, so a set
+/// `V41_MOE_DOWN_DN3` runs dn3 even with `V41_MOE_DOWN_DN2=0`; unset (or `0`) is the
+/// rollback to dn2 / kwide2. Needs n_blocks_in = 9 and n_rows a multiple of the
+/// geometry's rows per work-group (8; `grid` 16), else the dn2 / kwide2 arms decide.
+/// 2026-10-13 bench (gfx1151, cold weights over a 2.95 GB pool, production bound grid +
+/// device count, medians of 3 x 200 interleaved reps beside the live hub): `1` (dn3q)
+/// runs at 98-99% of the same-bytes streaming probe at b = 1..8, D = 4..16 (95-97% at
+/// D = 1-2) vs dn2's 66-96% and `static` (dn3l) 94-97%; b=4: D=4 149.7 -> 115.3 us,
+/// D=8 247.8 -> 219.0, D=16 447.7 -> 427.9; b=8: D=4 170.8 -> 115.2, D=8 289.3 ->
+/// 222.1, D=16 484.3 -> 430.6.
+pub fn moe_down_dn3_for(rows: u32) -> Option<crate::mxfp4::Dn3Geom> {
+    static D: std::sync::LazyLock<Option<crate::mxfp4::Dn3Geom>> =
+        std::sync::LazyLock::new(|| moe_down_dn3_parse(std::env::var("V41_MOE_DOWN_DN3").ok().as_deref()));
+    if (1..=MOE_DOWN_DN2_MAX_ROWS).contains(&rows) { *D } else { None }
 }
 
 /// `V41_MOE_WMMA_GATEUP` (default ON; `0` = the kwide gate+up at every size):
@@ -498,6 +533,38 @@ pub fn moe_wmma_down_for(rows: u32) -> bool {
     *D && rows >= MOE_WMMA_DOWN_MIN_ROWS
 }
 
+/// Largest pass (rows) whose MXFP4 gate+up may run the decode-regime kernel (`V41_MOE_PAIR_DEC`).
+pub const MOE_PAIR_DEC_MAX_ROWS: u32 = 8;
+
+/// `V41_MOE_PAIR_DEC` (default OFF; `1` = on): an MXFP4 gate+up pass (kwide
+/// selected, not the WMMA arm) of `rows <= 8` runs
+/// `mxfp4_pair_matvec_fused_swiglu_dec_*` (kernels/mxfp4_pair_decode.hip, 2026-10-13)
+/// instead of `mxfp4_pair_matvec_fused_swiglu_kwide`: same arguments, device-count
+/// contract and outputs, BIT-IDENTICAL `mid` (tests/mxfp4_pair_decode.rs). Built
+/// for the decode regime (b = 1..8 rows, 4-20 distinct cold experts): a persistent
+/// grid (no dead work-groups for the device-count bound) and a barrier-free load
+/// pipeline that keeps 4 super-block pairs in flight per wave instead of one.
+/// Measured (cold experts, kernel alone): 1.09-1.13x kwide at 1-1.5 members per
+/// expert (93-95% of an ideal read of the same bytes, vs kwide's 84-86%), up to
+/// 1.32x with shared experts. Read once. Trace stage `igpu.pair_dec`.
+pub fn moe_pair_dec_for(rows: u32) -> bool {
+    static D: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("V41_MOE_PAIR_DEC").as_deref() == Ok("1"));
+    *D && (1..=MOE_PAIR_DEC_MAX_ROWS).contains(&rows)
+}
+
+/// Does an MXFP4 gate+up pass of `rows` (n_blocks / n_rows of the call) take the
+/// decode-regime kernel on this engine? (Also the trace label's source of truth.)
+pub fn mxfp4_gateup_dec_selected(e: &DeviceEngine, dt: GgufType, rows: u32, n_blocks: u32, n_rows: u32) -> bool {
+    dt == GgufType::MXFP4
+        && pair_kwide_selected(dt, pair_variant_rollback())
+        && e.mxfp4pair.has_dec()
+        && moe_pair_dec_for(rows)
+        && !mxfp4_gateup_wmma_selected(e, dt, rows)
+        && n_blocks == crate::mxfp4_pair::MXFP4_DEC_N_BLOCKS
+        && n_rows % 2 == 0
+}
+
 /// Does an MXFP4 gate+up pass of `rows` take the int8-WMMA arm on this engine?
 /// (Also the trace label's source of truth, see [`pair_prefill_stage_rows`].)
 pub fn mxfp4_gateup_wmma_selected(e: &DeviceEngine, dt: GgufType, rows: u32) -> bool {
@@ -517,7 +584,9 @@ pub fn moe_wmma_f16_on() -> bool {
 /// [`pair_prefill_stage`] for a pass of `rows` on `e`: `igpu.pair_wmma_i8` /
 /// `igpu.pair_wmma_f16` when the MXFP4 gate+up takes a WMMA arm.
 pub fn pair_prefill_stage_rows(e: &DeviceEngine, dt: GgufType, rows: u32) -> &'static str {
-    if mxfp4_gateup_wmma_selected(e, dt, rows) {
+    if mxfp4_gateup_dec_selected(e, dt, rows, crate::config::BLOCKS_Q8K_GATE_IN, crate::config::N_FF_EXP) {
+        "igpu.pair_dec"
+    } else if mxfp4_gateup_wmma_selected(e, dt, rows) {
         if moe_wmma_f16_on() && e.mxfp4pair.has_wmma_f16() { "igpu.pair_wmma_f16" } else { "igpu.pair_wmma_i8" }
     } else {
         pair_prefill_stage(dt)
@@ -555,6 +624,13 @@ pub fn moe_gate_up_chunked_rows(
     n_wi_dev: Option<&DeviceBuffer<i32>>,
     rows: u32,
 ) -> eyre::Result<bool> {
+    if mxfp4_gateup_dec_selected(e, dt, rows, n_blocks, n_rows) {
+        e.mxfp4pair.launch_fused_swiglu_dec_ex(
+            s, mid, gate, up, xq, ew, group_count, expert_members, work_items, n_work_items,
+            gbpe, ubpe, n_used, max_per_expert, chunk, clamp, n_rows, n_blocks, n_wi_dev, rows,
+        )?;
+        return Ok(true);
+    }
     if mxfp4_gateup_wmma_selected(e, dt, rows) {
         let f16 = moe_wmma_f16_on() && e.mxfp4pair.has_wmma_f16();
         e.mxfp4pair.launch_fused_swiglu_wmma_arm(
@@ -603,6 +679,14 @@ pub fn moe_down_mxfp4(
             f16, s, partials, w_base, xq_base, group_count, expert_members, work_items, n_work_items,
             dbpe, xq_slot_stride, n_used, max_per_expert, chunk, n_rows, n_blocks_in, n_wi_dev,
         );
+    }
+    if let Some(geom) = moe_down_dn3_for(rows) {
+        if n_blocks_in == crate::mxfp4::SMALLB_DOWN_N_BLOCKS_IN && n_rows % (geom.rows_per_wave * geom.waves) == 0 {
+            return e.mxfp4.launch_by_expert_dn3_geom(
+                geom, s, partials, w_base, xq_base, group_count, expert_members, work_items, n_work_items,
+                dbpe, xq_slot_stride, n_used, max_per_expert, chunk, n_rows, n_blocks_in, n_wi_dev,
+            );
+        }
     }
     if moe_down_dn2_for(rows)
         && n_blocks_in == crate::mxfp4::SMALLB_DOWN_N_BLOCKS_IN
@@ -716,6 +800,28 @@ pub fn moe_gate_up_chunked_ex(
 
 #[cfg(test)]
 mod tests {
+    /// `V41_MOE_DOWN_DN3`: only `1` / `static` / `grid` select dn3 (default off), and every
+    /// dn3 geometry tiles the hub's N_EMBD rows (the dispatch arm's precondition).
+    #[test]
+    fn dn3_knob_and_geometries() {
+        use crate::mxfp4::{DN3_DEFAULT, DN3_GEOMS, DN3_GRID, DN3_STATIC};
+        assert_eq!(super::moe_down_dn3_parse(None), None);
+        assert_eq!(super::moe_down_dn3_parse(Some("0")), None);
+        assert_eq!(super::moe_down_dn3_parse(Some("")), None);
+        assert_eq!(super::moe_down_dn3_parse(Some("1")), Some(DN3_DEFAULT));
+        assert_eq!(super::moe_down_dn3_parse(Some("grid")), Some(DN3_GRID));
+        assert_eq!(super::moe_down_dn3_parse(Some("static")), Some(DN3_STATIC));
+        assert_eq!(super::moe_down_dn3_parse(Some("true")), None);
+        assert!(DN3_DEFAULT.persist_wgs > 0 && DN3_DEFAULT.queue);
+        assert!(DN3_STATIC.persist_wgs > 0 && !DN3_STATIC.queue && DN3_GRID.persist_wgs == 0);
+        // The queue's fallback must tile exactly like the default (same launcher checks).
+        assert_eq!(DN3_STATIC.rows_per_wave * DN3_STATIC.waves, DN3_DEFAULT.rows_per_wave * DN3_DEFAULT.waves);
+        for g in DN3_GEOMS {
+            assert_eq!(crate::config::N_EMBD % (g.rows_per_wave * g.waves), 0, "{g:?}");
+            assert!(g.waves >= 1 && g.waves <= 8, "{g:?}");
+        }
+    }
+
     /// `moe_wi_upper_bound` is >= the exact count for every split of M
     /// members into groups (brute force over small cases and a few big ones).
     #[test]
@@ -749,6 +855,17 @@ mod tests {
     }
 
     use super::*;
+
+    /// `V41_MOE_PAIR_DEC` is opt-in: unset, no pass size takes the decode kernel;
+    /// set, only decode passes (1..=8 rows) do.
+    #[test]
+    fn pair_dec_is_opt_in_and_decode_only() {
+        let on = std::env::var("V41_MOE_PAIR_DEC").as_deref() == Ok("1");
+        for rows in [0u32, 1, 2, 4, 8, 9, 16, 255, 256, 1024] {
+            let want = on && (1..=MOE_PAIR_DEC_MAX_ROWS).contains(&rows);
+            assert_eq!(moe_pair_dec_for(rows), want, "rows={rows} knob={on}");
+        }
+    }
 
     /// Regression guard for the 2026-09-04 fix: IQ2_S is gate/up on 42 of 43
     /// layers of the Vision-Exp mix, and before the fix it had no kwide arm,

@@ -7,7 +7,7 @@ use super::evtrace::Kind;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Every hub/box-2 kind (added to `evtrace`'s header list).
-pub static ALL: &[&Kind] = &[&HUB_REQ, &HUB_STEP, &HUB_PHASE, &STEP_DEV, &B2_REQ, &B2_READ, &B2_ENSURE, &B2_WRITE, &HUB_EMBED, &HUB_LH2];
+pub static ALL: &[&Kind] = &[&HUB_REQ, &HUB_STEP, &HUB_PHASE, &STEP_DEV, &B2_REQ, &B2_READ, &B2_ENSURE, &B2_WRITE, &HUB_EMBED, &HUB_LH2, &HUB_B1];
 
 // ---- hub: step context for per-request records ----
 
@@ -122,6 +122,9 @@ pub static HUB_STEP: Kind = Kind {
         "sub_predicted_miss", "sub_reads_avoided", "sub_picks_swapped", "sub_blocked", "sub_plan_failed", "sub_admits_queued", "sub_incoming_covered",
         // admissions the TinyLFU gate refused (`b2_mirror::admit_passes`, V41_SUB_ADMIT_GATE)
         "sub_admits_gated",
+        // the gate in detail (`b2_mirror::take_admit_gate_stats`): distinct experts refused, those refused in an
+        // earlier step within the window too, admissions below the bar by weight / by second chance, the watermark
+        "sub_gated_distinct", "sub_gated_repeat", "sub_admits_weight", "sub_admits_second", "sub_gate_bar",
         // pinning (b2_mirror::take_pin_stats; NaN when `V41_B2_PIN` is off):
         // SURPRISES = sent picks the mirror held that box 2 paged anyway (must
         // be 0), held picks sent, release words queued, box 2's pinned count
@@ -146,6 +149,21 @@ pub static HUB_STEP: Kind = Kind {
         // Tier B (see above)
         "dev_skipped", "t_fwd_sync",
     ),
+};
+
+/// Box 1's DECODE paging of one decode step (multistream), EVERY step (not only profiled ones), joined to `hub_step`
+/// by `step` (`hub_step` is at its field limit): pager counter deltas from the step's start to its end -- misses,
+/// requests, read ms and the wall the hub spent in `ensure` (`dec_ensure_ms`), booked by ROW KIND since 10-14 (decode
+/// `ensure` used to be booked as prefill) -- plus the step's hedged reads (`v4flash_core::hedge`: fired / won by the
+/// mirror, Engram and expert) and the protected-claim fallbacks (`V41_B1_PROTECT_OWNED`). `pf_*` = prefill paging
+/// that ran since the previous decode step ended (a prefill tick between steps).
+pub static HUB_B1: Kind = Kind {
+    id: 16,
+    name: "hub_b1",
+    fields: &[
+        "step", "rows", "dec_requests", "dec_misses", "dec_read_ms", "dec_ensure_ms", "pf_misses", "pf_read_ms",
+        "eng_hedge_fired", "eng_hedge_won_mirror", "exp_hedge_fired", "exp_hedge_won_mirror", "protect_fallback",
+    ],
 };
 
 /// Per-step counters of the predicted-miss look-ahead prefetch

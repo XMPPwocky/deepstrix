@@ -735,6 +735,19 @@ crate::knobs! {
     /// UNCAPTURED (after `g.router_matvec`'s graph ends), so the scalar argument follows the
     /// knob. Owner 10-07: protect 1 -> 2 under k1 (the hints cover ranks 1-2), per-turn A/B.
     pub static SUB_PROTECT = Knob::int("V41_SUB_PROTECT", 2, 0, 6).live();
+    /// `V41_SUB_ADMIT_FRAC` (default 1, 0..=1; live; needs `V41_SUB_ADMIT_GATE`): the admission gate's bar as a
+    /// fraction of the release watermark (`PinLedger::admission_decide`). 1 = the gate as before, 0 = open.
+    pub static SUB_ADMIT_FRAC = Knob::real("V41_SUB_ADMIT_FRAC", 1.0, 0.0, 1.0).live();
+    /// `V41_SUB_ADMIT_WEIGHT` (default 0 = off, 0..=1; live): a box-2 want the cache prior displaced whose routing
+    /// weight is at least this is admitted in the background even below the gate's bar: a heavy swap moves the most
+    /// of the row's output. The weight is on the scale of the row's final weights (sum 1, uniform = 1/6) and is a
+    /// LOWER bound: the heaviest experts the prior brought in, paired in rank order (every displaced pick outscores
+    /// every one brought in, by less than lambda x the row's score range). Mode 2: the pick's own weight.
+    pub static SUB_ADMIT_WEIGHT = Knob::real("V41_SUB_ADMIT_WEIGHT", 0.0, 0.0, 1.0).live();
+    /// `V41_SUB_ADMIT_SECOND` (default 0 = off, decode steps, 0..=4096; live): second chance -- a displaced want
+    /// the gate refused in an earlier step at most this many steps ago is admitted below the bar, so one expert
+    /// is not swapped away over and over through a stretch that keeps asking for it.
+    pub static SUB_ADMIT_SECOND = Knob::int("V41_SUB_ADMIT_SECOND", 0, 0, 4096).live();
     /// `V41_B2_PIN_PREFILL_BAND` (default 2048): `b2_mirror::pin_prefill_band`.
     /// Live; `V41_B2_PIN_PREFILL_BAND_FILE` still works.
     pub static B2_PIN_PREFILL_BAND = Knob::int("V41_B2_PIN_PREFILL_BAND", 2048, 0, u32::MAX as u64).legacy("V41_B2_PIN_PREFILL_BAND_FILE");
@@ -765,6 +778,11 @@ crate::knobs! {
     /// redeploy): without it a landing for L+2 evicts layer L+1's pages (review r8 #1). With 1024-row lanes (4 requests
     /// per layer) also raise `V41_LM_PREFETCH_PER_REQ` to ~64. `0` = off (the pre-P3 behaviour).
     pub static LM_PREFETCH_AHEAD = Knob::int("V41_LM_PREFETCH_AHEAD", 0, 0, 8).live();
+    /// `V41_LM_PREFETCH_LAST_ONLY` (default ON; LIVE): the rolling prefetch runs only in a job's LAST window (no further
+    /// window opens: `LmWindow::last`). There the layers a pass has left are dead for the job, so a landing's
+    /// evict-behind victim is free; in an earlier window of a multi-window job they are the NEXT window's pages
+    /// (10-11 A/B: steady windows went from 0 to 1.8 box-2 misses/request with streaming on). `0` = every window.
+    pub static LM_PREFETCH_LAST_ONLY = Knob::flag("V41_LM_PREFETCH_LAST_ONLY", true).live();
     /// `V41_SUB_DEFER_ACCEPTED` (default off; live): a speculative block's
     /// cache-prior admissions, pin want counts and hot-set picks wait for its
     /// accept and only the kept rows' are applied (`b2_mirror::defer_flush`).
@@ -845,6 +863,14 @@ crate::knobs! {
     /// (stage_b's R1 at decode rows), so a captured / replayed router never disagrees with the look-ahead
     /// site about who computed layer l+1's logits.
     pub static DGPU_ROUTER_X2 = Knob::flag("V41_DGPU_ROUTER_X2", true).live();
+    /// `V41_DGPU_QKV_FRONT` (default OFF; live, read per lane-layer): fusion group G2 -- the decode
+    /// attention front (input quantize, q_a + kv GEMVs, q_a rms + quantize, q_b GEMV, q rope, kv
+    /// rms / rope / fp8, window append: 8 launches) as TWO (`QkvFront::launch_a` / `launch_b`),
+    /// bit-identical (tests/qkv_front_bitexact.rs). Only at rows 1..=8 on the dp4a arms with
+    /// `V41_DEC_FUSE`, on the DIRECT path (no graph capture / replay); everything else keeps the
+    /// chain. tests/bench_qkv_front_chain.rs: -18.1..-19.5 us per lane-layer (cold, b = 1..8; warm
+    /// -16.8..-19.2), 8 -> 2 launches; at 2 lanes x 40 layers ~1.5 ms of dGPU time per step.
+    pub static DGPU_QKV_FRONT = Knob::flag("V41_DGPU_QKV_FRONT", false).live();
     /// `V41_MTP_MHC_FAST` (default on; live, read per drafter sub-block): each DSpark drafter mHC
     /// sub-block (RMS + the 24-row mix matvec per draft row + Sinkhorn split + carry copy + collapse
     /// + attn/ffn norm, ~10 launches) as ONE `MhcArena::launch_fast` (mode `MIX_NORMED`), bit-identical
@@ -896,6 +922,73 @@ crate::knobs! {
     /// shared expert as the addend when there is none): one launch fewer per lane-layer, out_hc
     /// bit-identical. Off = the separate vec_add before box 2's wait, as before.
     pub static DGPU_COMBINE3 = Knob::flag("V41_DGPU_COMBINE3", true).live();
+    /// `V41_DGPU_G1_FUSED` (default OFF; live, read per decode lane-layer): dGPU fusion group G1 --
+    /// the decode router block (pre-ffn collapse, router of l + the k1 look-ahead's l+1, the cache
+    /// prior's upload, both top-ks, box 2's Q8_K rows, the readback pack, the M62 counts) as ONE
+    /// launch (`G1RouterBlock`, kernels/g1_router_block.hip) instead of nine queue operations; every
+    /// output bit-identical (tests/g1_router_block_bitexact.rs). Only where the current chain is
+    /// the direct mHC-fast + mix-late fp32-router decode shape (`g1_on` in pre_moe_chain);
+    /// everything else keeps the current path. `selected_ready` is recorded after it as before.
+    /// Bench 10-13 (tests/bench_g1_router_block.rs, cold weights, beside the hub): queued group wall
+    /// b=1 66.1 -> 34.4 us, b=4 72.0 -> 39.6, b=8 88.7 -> 51.6, b=16 122.8 -> 73.1; lane-layer chain
+    /// (bench_dgpu_chain_map reuse vs reuse_g1, warm) b=4 307.3 -> 283.1 us, host enqueue -12 us.
+    /// Round 2 (G1-optimal, same knob): the default kernels are family "r" (paced u32 gate ring, x
+    /// staged in consumption order, scalar flag polls, threshold + rank selection); cold group wall
+    /// vs round 1: b=1 33.6 -> 31.9 us, b=2 36.9 -> 34.3, b=4 41.5 -> 38.0, b=8 52.9 -> 50.2,
+    /// b=16 74.4 -> 72.2. `V41_DGPU_G1_VARIANT` (startup, bench / A/B) selects a round-1 kernel.
+    pub static DGPU_G1_FUSED = Knob::flag("V41_DGPU_G1_FUSED", false).live();
+    /// `V41_ATTN_G3` (default OFF; live since 2026-10-13, read once per decode lane-layer): fusion
+    /// group G3 -- attn_meta_fill + indexer_gather + the fused decode attention + rope_inv_quant_q8
+    /// as ONE launch (`forward_prefill::attn_g3`), bit-identical quantized heads.
+    pub static ATTN_G3 = Knob::flag("V41_ATTN_G3", false).live();
+    /// `V41_ATTN_G3_KERNEL` (default `g3`; live, read per G3 launch): which kernel runs a G3
+    /// lane-layer. `g3` = round 1's `attn_dec_g3` (one WG per row and head tile); `w1` / `w2` / `w4` =
+    /// the G3-optimal "W" kernels (`attn_dec_g3o`: one WG per row, head tile and 1/n of the dims, the
+    /// scores and softmax replicated per dim part, pipelined loads, faster softmax / epilogue); `auto`
+    /// = `attn_dec_g3o::auto_mode` (W4 at b = 1, W2 at b = 2..3, W1 from b = 4 on rows of >= 384 keys,
+    /// else `g3`). Every choice writes the same bytes (tests/attn_g3o.rs). Measured 10-13
+    /// (tests/attn_g3o.rs bench_g3o_chain_wall, paired vs `g3`): -3.4 us/lane-layer at b = 1, -2.3 at
+    /// b = 2, -1.0..-1.3 at b = 3, -0.4..-1.5 from b = 4 on long rows; docs/v41/DECODE_OPT_KNOBS.md.
+    pub static ATTN_G3_KERNEL = Knob::choice("V41_ATTN_G3_KERNEL", 0, &[&["g3"], &["auto"], &["w1"], &["w2"], &["w4"]]).live();
+    /// `V41_DGPU_G6_BOUNDARY` (default `off`; live, read at each decode Post of the ready-first
+    /// driver): fusion group G6 -- the decode layer BOUNDARY (box 2's partial upload, the FFN combine
+    /// `hc_post_from_split_batched_add2` / `_add`, and the next layer's `mhc_fast_batched` pre-attn
+    /// sub-block: 3 queue ops on `de.compute`) as ONE `g6_boundary` launch, every output bit-identical
+    /// (tests/g6_boundary_bitexact.rs). The Post defers the combine; the next layer's chain launches
+    /// it in place of the mHC sub-block (or flushes it as the old combine where the fused path does
+    /// not apply: Engram / MTP-capture / dump layers, graphs, the split mixes). How box 2's partial
+    /// gets there: `early` (`1`, `on`) = its pinned H2D on the dGPU's upload stream `de.up` the moment
+    /// the reply is consumed, `de.compute` waiting on it (off the compute stream's timeline);
+    /// `zc` = read zero-copy from the pinned staging inside the launch (PCIe in the kernel:
+    /// ~3 us per row, measured). tests/bench_g6_boundary.rs: docs/v41/DECODE_OPT_KNOBS.md.
+    /// `V41_DGPU_G4_SHARED` (default OFF; live, read per decode lane-layer): fusion group G4 -- the
+    /// decode shared expert's input quantize and the late FFN mixes (`mhc_fast` mix NORMED + carry,
+    /// whose 24 workgroups per row each recomputed the row's fp64 RMS) as ONE launch (`g4_qmix`: the
+    /// RMS once per row, the mix workgroups waiting on it), issued ahead of the shared expert's
+    /// GEMVs, which keep their launches (at the byte roof); every output bit-identical
+    /// (tests/g4_shared_bitexact.rs). Only on the direct decode path with the late mixes
+    /// (`ffn_mix_late`), the dp4a arm and Q8_0 shared weights; everything else keeps the chain.
+    /// docs/v41/DECODE_OPT_KNOBS.md.
+    pub static DGPU_G4_SHARED = Knob::flag("V41_DGPU_G4_SHARED", false).live();
+    /// `V41_DGPU_SX_DEFER` (default OFF; LIVE since 10-17, SAMPLED ONCE per ready-first step -- one
+    /// load at the driver's entry, held for every lane-layer of that step, logged as `ms.step`
+    /// `sx_on`; a flip lands at the next step, never mid-step):
+    /// the decode shared expert (G4's launch + GEMVs, or the plain chain; ~92 us per lane-layer) is
+    /// not enqueued at the end of its lane's chain but DISPATCHED later on the same in-order dGPU
+    /// stream (`BatchDgpuScratch::sx_pending`): right after the OTHER lane's next chain is enqueued
+    /// (so that chain no longer queues behind it), else when the driver has nothing ready and the
+    /// dGPU stream has drained (it idles anyway), else right before this lane's Post (its combine
+    /// reads `ffn_shared`). Never launched at the driver's exit: an error exit drops what is
+    /// pending (the step is discarded). Same kernels, inputs and outputs, only the enqueue position
+    /// moves; the flush always launches direct. Only where no graph can capture it (`V41_MS_GRAPHS`
+    /// off at defer time), no mHC split, no dumps; the lockstep / pipelined / single-lane drivers
+    /// and prefill never defer. Counters `forward_prefill::SX_*` (`ms.step` sx_def / sx_a / sx_b /
+    /// sx_d / sx_drop: sx_b = the share whose ~92 us landed on its own lane's path). Live is safe:
+    /// nothing is allocated or sized by it (the deferral reuses the lane's scratch), the flushes
+    /// and exit rules never read it (they act on what is pending), and every step starts and ends
+    /// with nothing pending (asserted), so an on step and an off step can follow in any order.
+    pub static DGPU_SX_DEFER = Knob::flag("V41_DGPU_SX_DEFER", false).live();
+    pub static DGPU_G6_BOUNDARY = Knob::choice("V41_DGPU_G6_BOUNDARY", 0, &[&["off", "0"], &["early", "1", "on"], &["zc"]]).live();
     /// `V41_B1_HOT_POLICY` (`interleave` default since 2026-10-10 | `top`; live, read at each hot-set refresh): who owns
     /// each layer's hot experts (docs/v41/HOT_SPLIT_DESIGN.md). `top` = box 1 owns the top
     /// `per_layer()` (today, bit-identical); `interleave` = box 1 holds `V41_B1_HOT_TARGET` of the
@@ -938,6 +1031,102 @@ crate::knobs! {
     pub static B1_HOT_REP = Knob::int("V41_B1_HOT_REP", 0, 0, 64).live();
     /// `V41_B1_HOT_REP_HYST` (default 5; live): the replicated set's rank hysteresis.
     pub static B1_HOT_REP_HYST = Knob::int("V41_B1_HOT_REP_HYST", 5, 0, 384).live();
+    /// `V41_B1_HOT_REP_LEG` (`cost` default | `box1` | `box2`; live, read per decode lane-layer): the leg of a
+    /// replicated pick (design 3.1, `hot_split::rep_legs`). `cost` = the faster leg among the boxes that hold it;
+    /// `box1` / `box2` pin the leg (a function of STATE only).
+    pub static B1_HOT_REP_LEG = Knob::choice("V41_B1_HOT_REP_LEG", 0, &[&["cost"], &["box1"], &["box2"]]).live();
+    /// `V41_B1_HOT_LEG_*` (live, read per decode lane-layer with a replicated pick): the leg choice's cost model
+    /// (`hot_split::LegCosts`): iGPU ms = IG0 + IG_D d + IG_N n + IG_B b; box 2 us = link(b) + LINK_ADD_US + S0 +
+    /// SD d + SB b, plus OPEN_MS for a leg the replicated picks would open.
+    pub static B1_HOT_LEG_IG0 = Knob::real("V41_B1_HOT_LEG_IG0", 0.100, 0.0, 100.0).live();
+    pub static B1_HOT_LEG_IG_D = Knob::real("V41_B1_HOT_LEG_IG_D", 0.0774, 0.0, 100.0).live();
+    pub static B1_HOT_LEG_IG_N = Knob::real("V41_B1_HOT_LEG_IG_N", 0.0046, 0.0, 100.0).live();
+    pub static B1_HOT_LEG_IG_B = Knob::real("V41_B1_HOT_LEG_IG_B", 0.0397, 0.0, 100.0).live();
+    pub static B1_HOT_LEG_S0_US = Knob::real("V41_B1_HOT_LEG_S0_US", 116.0, 0.0, 100000.0).live();
+    pub static B1_HOT_LEG_SD_US = Knob::real("V41_B1_HOT_LEG_SD_US", 99.9, 0.0, 100000.0).live();
+    pub static B1_HOT_LEG_SB_US = Knob::real("V41_B1_HOT_LEG_SB_US", 15.6, 0.0, 100000.0).live();
+    pub static B1_HOT_LEG_LINK_ADD_US = Knob::real("V41_B1_HOT_LEG_LINK_ADD_US", 0.0, 0.0, 100000.0).live();
+    pub static B1_HOT_LEG_OPEN_MS = Knob::real("V41_B1_HOT_LEG_OPEN_MS", 0.2, 0.0, 100.0).live();
+    /// `V41_PREFILL_COLD_B1` (`off` default | `short` | `all`; live, read per prefill lane-layer): a prefill pick whose
+    /// home is box 2 but which box 2 does not hold (the mirror: not held / soft / pending / incoming) is COLD -- box 2
+    /// would read it from disk while the hub waits (82% of the hub's box-2 wait is a job's first window, 10-12). A cold
+    /// pick box 1 already holds is computed on box 1 (no read anywhere); of the rest, `V41_PREFILL_COLD_B1_FRAC` (at most
+    /// `V41_PREFILL_COLD_B1_MAX` per request) are read and computed on box 1, in parallel with box 2's reads of the rest.
+    /// `short` = jobs without a frozen prefill split; `all` = every prefill request (changes a long job's split per
+    /// window: no bit-identity across windows).
+    pub static PREFILL_COLD_B1 = Knob::choice("V41_PREFILL_COLD_B1", 0, &[&["off"], &["short"], &["all"]]).live();
+    /// `V41_PREFILL_COLD_B1_FRAC` (default 0.5; live): share of a request's cold picks read on box 1.
+    pub static PREFILL_COLD_B1_FRAC = Knob::real("V41_PREFILL_COLD_B1_FRAC", 0.5, 0.0, 1.0).live();
+    /// `V41_PREFILL_COLD_B1_MAX` (default 8; live): box-1 cold reads per request at most. Box 1's pool is one LRU that
+    /// does not protect decode's owned set; ~20 spare slots per layer beyond it (10-12), and a layer gets 2-4 requests per
+    /// window, so 8 keeps a window's extra box-1 reads inside the spare slots.
+    pub static PREFILL_COLD_B1_MAX = Knob::int("V41_PREFILL_COLD_B1_MAX", 8, 0, 384).live();
+    /// `V41_PREFILL_PIN_INFLIGHT` (default off; live, read at each layer-outer prefill pass): both lanes PIN the box-1
+    /// slots their in-flight MoE reads (`ExpertPager::pin_inflight`; the victim search skips them), so a prefill
+    /// `ensure` that pages no longer drains the other lane's iGPU MoE first (the drain stalled the whole two-lane
+    /// pipeline on every box-1 miss). One iGPU sync at the pass start; all pins waited out at its end.
+    pub static PREFILL_PIN_INFLIGHT = Knob::flag("V41_PREFILL_PIN_INFLIGHT", false).live();
+    /// `V41_PREFILL_COLD_ASYNC` (default off; live, read at each layer-outer pass): the `V41_PREFILL_COLD_B1` share of a
+    /// request's cold picks is read LATE on box 1 (background readers, docs/v41/PREFILL_COLD_ASYNC_DESIGN.md) and
+    /// computed by a late iGPU MoE pass joined at the start of the next unit, instead of a synchronous read in
+    /// `ensure`. Needs `V41_PREFILL_PIN_INFLIGHT` and the late readers, which start only with `V41_PREFILL_COLD_STAGES`
+    /// > 0 in the hub's environment (static, default 0): a live flip without them does nothing.
+    pub static PREFILL_COLD_ASYNC = Knob::flag("V41_PREFILL_COLD_ASYNC", false).live();
+    /// `V41_PREFILL_COLD_ASYNC_RANGE` (default off; live, read at the start of each range pass): the same LATE reads
+    /// as `V41_PREFILL_COLD_ASYNC`, in the passes OUTSIDE layer-outer windows -- a job's chunked encoder chunks
+    /// (`prefill_job_chunk` below one window) and EVERY CED replay (`prefill_job_finish`) -- which otherwise read the
+    /// `V41_PREFILL_COLD_B1` share synchronously in `ensure` on the hub thread (~3.5 ms per miss, 10-14 TTFT analysis).
+    /// Same schedule as the window pass (join of unit t at the launch of unit t+1, or in its own post), same pins,
+    /// same exactness argument (tests/late_exactness.rs `late_pass_matches_main_pass_range`). Independent of
+    /// `V41_PREFILL_COLD_ASYNC`; needs `V41_PREFILL_PIN_INFLIGHT` and the late readers (`V41_PREFILL_COLD_STAGES` > 0).
+    pub static PREFILL_COLD_ASYNC_RANGE = Knob::flag("V41_PREFILL_COLD_ASYNC_RANGE", false).live();
+    /// `V41_PREFILL_COLD_LATE_MAX_LAYER` (default 20; live): NEW late reads per layer per window (~ box 1's spare pool
+    /// slots per layer beyond decode's owned set).
+    pub static PREFILL_COLD_LATE_MAX_LAYER = Knob::int("V41_PREFILL_COLD_LATE_MAX_LAYER", 20, 0, 384).live();
+    /// `V41_PREFILL_COLD_FORCE_LATE` (GATE ONLY, default 0 = off; live): during a late pass, box-1-HOME picks with
+    /// `id % N == 0` go through the late pass instead of the main one (resident: no read). The box-1 / box-2 assignment
+    /// is unchanged, so the output may differ only by f32 reassociation (tests/late_exactness.rs).
+    pub static PREFILL_COLD_FORCE_LATE = Knob::int("V41_PREFILL_COLD_FORCE_LATE", 0, 0, 384).live();
+    /// `V41_PREFILL_COLD_LATE_SKIP` (GATE ONLY, default off; live): the late join lands its reads and pushes but SKIPS
+    /// the late MoE pass and its add -- the negative control: a missing contribution the gate must catch.
+    pub static PREFILL_COLD_LATE_SKIP = Knob::flag("V41_PREFILL_COLD_LATE_SKIP", false).live();
+    /// `V41_EXPERT_HEDGE_MS` (default 0 = off; live, pushed into `v4flash_core::hedge` by its hook): an expert
+    /// weight-plane read through the striped mirror path (`read_range_into_direct_mirrored`, `V41_EXPERT_MIRROR_LAYOUT`)
+    /// whose PRIMARY (E100) share is not back within this many ms is read from the mirror copy too, first answer wins
+    /// (same bytes: bit-identical). Against the E100's ~1 Hz ~100 ms read pauses (10-14 decode-spike analysis);
+    /// suggested 15 (normal reads are well under it). At most `hedge::MAX_HEDGES_IN_FLIGHT` hedges outstanding.
+    pub static EXPERT_HEDGE_MS = Knob::int("V41_EXPERT_HEDGE_MS", 0, 0, 10_000).live().hook(expert_hedge_hook);
+    /// `V41_B1_MIRROR_FRAC` (live; no effect while unset): the HUB's share of each striped expert weight read that goes
+    /// to the mirror drive, pushed into `v4flash_core::hf_v41::set_expert_mirror_frac` by its hook. The start-up value
+    /// stays the env seed `V41_EXPERT_MIRROR_FRAC` (0.4 in production since 10-13); this knob only overrides it, so
+    /// the split can be tuned on live paging without a restart. Removing the line keeps the last pushed value until
+    /// the next restart. Not for box 2: its daemon has its own live `mirror_frac`.
+    /// (11-30, 420 s of live paging at 0.4: the E100 ran 2.2-3.2 GB/s with 30-110 requests in flight at 2.5 ms each
+    /// while the mirror served its share at ~1 ms with an empty queue -- every read waited on its E100 part.)
+    pub static B1_MIRROR_FRAC = Knob::real("V41_B1_MIRROR_FRAC", 0.4, 0.0, 1.0).live().hook(b1_mirror_frac_hook);
+    /// `V41_B1_PROTECT_OWNED` (default off; live, read per prefill miss / prefetch admission / long-job split): box 1's
+    /// OWNED experts (`hot_set::box1_owns`) stay resident through prefill. A PREFILL row's `ensure` miss claims a slot
+    /// skipping owned slots (as the late join), plain LRU only when nothing else is evictable; an admitted prefetch
+    /// does the same; a long job's split filler leaves 2 slots/layer of headroom.
+    /// (10-14: ~80% of decode's synchronous box-1 misses were owned experts PREFILL had evicted.)
+    pub static B1_PROTECT_OWNED = Knob::flag("V41_B1_PROTECT_OWNED", false).live();
+    /// `V41_B1_REWARM_AFTER_PREFILL` (default off; live; needs `V41_B1_PROTECT_OWNED`): when a prefill burst ends with
+    /// no prefill job left, every OWNED but non-resident expert (decoder layers first, at most `hot_set::REWARM_MAX`)
+    /// goes on a LOW-priority rewarm queue for the background prefetcher, drained with what each decode step's
+    /// `V41_B1_HOT_PREWARM_STEP` budget leaves after the hot-set newcomers; ownership is re-checked at take time.
+    pub static B1_REWARM_AFTER_PREFILL = Knob::flag("V41_B1_REWARM_AFTER_PREFILL", false).live();
+}
+
+/// Pushes a SET `V41_B1_MIRROR_FRAC` into the core read path; unset leaves the reader's value alone.
+fn b1_mirror_frac_hook(k: &Knob) {
+    if k.source() != Source::Default {
+        v4flash_core::hf_v41::set_expert_mirror_frac(k.f64() as f32);
+    }
+}
+
+/// Pushes `V41_EXPERT_HEDGE_MS` into the core read path (it cannot read this crate's knobs).
+fn expert_hedge_hook(k: &Knob) {
+    v4flash_core::hedge::set_expert_hedge_ms(k.get());
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use color_eyre::eyre::{self, eyre, Context};
 
@@ -113,24 +114,33 @@ pub fn stripe_plan(span: usize, cut: usize, stripes: usize) -> Vec<(usize, usize
 
 pub struct SafetensorsDir {
     dir: PathBuf,
-    files: Vec<File>,
+    files: Vec<Arc<File>>,
     /// Second handle per shard opened `O_DIRECT`, for [`Self::read_range_into_direct`].
     /// `None` where the filesystem refused the flag. See that method for why.
-    direct_files: Vec<Option<File>>,
+    direct_files: Vec<Option<Arc<File>>>,
     /// `V41_EXPERT_MIRROR_DIR`: a second copy of the checkpoint on another
-    /// drive; per shard an `O_DIRECT` handle to the same-named file there
-    /// (None when absent). `read_range_into_direct_split` reads the tail of a
-    /// range from it concurrently with the head from `direct_files`, so ONE
-    /// expert miss is served by two drives (box 2, 2026-09-22).
-    mirror_files: Vec<Option<File>>,
+    /// drive; per shard an `O_DIRECT` handle to the same-named file there.
+    /// `read_range_into_direct_split` reads the tail of a range from it
+    /// concurrently with the head from `direct_files`, so ONE expert miss is
+    /// served by two drives (box 2, 2026-09-22). `None` when absent OR not a
+    /// copy of this shard (`crate::mirror_check`: identity, size, header,
+    /// sampled data -- never on size alone).
+    mirror_files: Vec<Option<Arc<File>>>,
     shard_names: Vec<String>,
     tensors: HashMap<String, StTensor>,
 }
 
 impl SafetensorsDir {
     /// Open every shard named by `model.safetensors.index.json` (or the single
-    /// `model.safetensors`) and parse all headers. Cheap: headers only.
+    /// `model.safetensors`) and parse all headers. Cheap: headers only (plus,
+    /// with `V41_EXPERT_MIRROR_DIR`, the mirror verification of
+    /// `crate::mirror_check`: two headers and a few 64 KiB samples per shard).
     pub fn open(dir: impl AsRef<Path>) -> eyre::Result<Self> {
+        Self::open_with_mirror(dir, std::env::var_os("V41_EXPERT_MIRROR_DIR").map(PathBuf::from))
+    }
+
+    /// `open` with the mirror dir given explicitly (`None` = no mirror) instead of read from `V41_EXPERT_MIRROR_DIR`.
+    pub fn open_with_mirror(dir: impl AsRef<Path>, mirror_dir: Option<PathBuf>) -> eyre::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let index_path = dir.join("model.safetensors.index.json");
         let shard_names: Vec<String> = if index_path.exists() {
@@ -159,9 +169,11 @@ impl SafetensorsDir {
         };
 
         let mut files = Vec::with_capacity(shard_names.len());
-        let mut direct_files: Vec<Option<File>> = Vec::with_capacity(shard_names.len());
-        let mirror_dir: Option<std::path::PathBuf> = std::env::var_os("V41_EXPERT_MIRROR_DIR").map(std::path::PathBuf::from);
-        let mut mirror_files: Vec<Option<File>> = Vec::with_capacity(shard_names.len());
+        let mut direct_files: Vec<Option<Arc<File>>> = Vec::with_capacity(shard_names.len());
+        // The mirror must be the SAME checkpoint: a refused dir (HF identity / config / index) has no shard handles.
+        let mirror_ok = mirror_dir.as_ref().map(|m| crate::mirror_check::verify_dirs(&dir, m, shard_names.len()).is_ok());
+        let (mut mirror_missing, mut mirror_differs) = (0usize, 0usize);
+        let mut mirror_files: Vec<Option<Arc<File>>> = Vec::with_capacity(shard_names.len());
         let mut tensors = HashMap::new();
         for (shard, sname) in shard_names.iter().enumerate() {
             let path = dir.join(sname);
@@ -232,18 +244,51 @@ impl SafetensorsDir {
                     .read(true)
                     .custom_flags(libc::O_DIRECT)
                     .open(&path)
-                    .ok(),
+                    .ok()
+                    .map(Arc::new),
             );
-            mirror_files.push(mirror_dir.as_ref().and_then(|d| {
-                let mp = d.join(path.file_name()?);
-                // Same size, or it is not a copy of this shard.
-                let same = std::fs::metadata(&mp).ok()?.len() == std::fs::metadata(&path).ok()?.len();
-                same.then(|| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&mp).ok()).flatten()
-            }));
-            files.push(f);
+            mirror_files.push(match (mirror_dir.as_ref(), mirror_ok) {
+                (Some(d), Some(true)) => {
+                    let mp = d.join(sname);
+                    match crate::mirror_check::verify_shard(&path, &mp) {
+                        crate::mirror_check::Verdict::Same => match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&mp) {
+                            Ok(f) => Some(Arc::new(f)),
+                            Err(e) => {
+                                eprintln!("safetensors: expert mirror {} verified but its O_DIRECT open failed ({e}): this shard reads the primary only", mp.display());
+                                None
+                            }
+                        },
+                        crate::mirror_check::Verdict::Missing => {
+                            mirror_missing += 1;
+                            None
+                        }
+                        crate::mirror_check::Verdict::Differs(_) => {
+                            mirror_differs += 1;
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            });
+            files.push(Arc::new(f));
         }
-        if mirror_dir.is_some() {
-            eprintln!("safetensors: expert mirror {} shards of {} usable from {}", mirror_files.iter().filter(|m| m.is_some()).count(), shard_names.len(), mirror_dir.as_ref().unwrap().display());
+        if let Some(m) = mirror_dir.as_ref() {
+            let (acc, mis, miss) = crate::mirror_check::counters();
+            let usable = mirror_files.iter().filter(|m| m.is_some()).count();
+            eprintln!(
+                "safetensors: expert mirror {usable} shards of {} usable from {} ({}; process counters: accepted {acc} mismatched {mis} missing {miss})",
+                shard_names.len(),
+                m.display(),
+                match mirror_ok {
+                    Some(false) => "WHOLE MIRROR REJECTED: not the same checkpoint".to_string(),
+                    _ => format!(
+                        "verified: identity, size, header, {} x {} KiB samples; {mirror_differs} REJECTED as not a copy, {} missing",
+                        crate::mirror_check::SAMPLES,
+                        crate::mirror_check::SAMPLE_BYTES >> 10,
+                        mirror_missing
+                    ),
+                }
+            );
         }
         Ok(Self { dir, files, direct_files, mirror_files, shard_names, tensors })
     }
@@ -334,6 +379,38 @@ impl SafetensorsDir {
             .ok_or_else(|| eyre!("{}: shard {} not open", t.name, t.shard))?;
         file.read_exact_at(dst, t.offset + byte_off)
             .wrap_err_with(|| format!("pread {} bytes at {} in {} for {}", dst.len(), t.offset + byte_off, self.shard_names[t.shard], t.name))?;
+        Ok(())
+    }
+
+    /// `read_range_into_cached` HEDGED on a decode-critical thread (`hedge::expert_hedge_here`; the expert SCALE plane,
+    /// `hf_v41::read_expert_hf_layout`): the primary's buffered pread on a detached thread into an owned buffer; past
+    /// the deadline the same range is read from the mirror (O_DIRECT, aligned bounce) and the first answer is copied in.
+    /// Not critical / no knob / no mirror for the shard: exactly `read_range_into_cached`.
+    pub fn read_range_into_cached_hedged(&self, t: &StTensor, byte_off: u64, dst: &mut [u8]) -> eyre::Result<()> {
+        let (Some(d), Some(Some(mirror))) = (crate::hedge::expert_hedge_here(), self.mirror_files.get(t.shard)) else {
+            return self.read_range_into_cached(t, byte_off, dst);
+        };
+        let end = byte_off.checked_add(dst.len() as u64).ok_or_else(|| eyre!("{}: range overflow", t.name))?;
+        if end > t.len || dst.is_empty() {
+            return self.read_range_into_cached(t, byte_off, dst);
+        }
+        let (pf, mf, abs, len) = (self.files[t.shard].clone(), mirror.clone(), t.offset + byte_off, dst.len());
+        let name = format!("{} ({})", t.name, self.shard_names[t.shard]);
+        let n2 = name.clone();
+        let primary = move |_: usize| -> eyre::Result<Vec<u8>> {
+            crate::hedge::test_primary_delay();
+            let mut v = vec![0u8; len];
+            pf.read_exact_at(&mut v, abs).wrap_err_with(|| format!("hedged primary scale read of {name}"))?;
+            Ok(v)
+        };
+        let mirror_read = move |_: usize| -> eyre::Result<Vec<u8>> {
+            let mut v = vec![0u8; len];
+            let mut sc = crate::hedge::AlignedBuf::new(len + 2 * crate::hedge::AlignedBuf::ALIGN)?;
+            crate::hedge::read_direct_small(&mf, abs, &mut v, &mut sc).wrap_err_with(|| format!("hedged mirror scale read of {n2}"))?;
+            Ok(v)
+        };
+        let (mut got, _) = crate::hedge::hedged(1, d, Arc::new(primary), Arc::new(mirror_read), &crate::hedge::EXPERT)?;
+        dst.copy_from_slice(&got.pop().expect("one chunk"));
         Ok(())
     }
 
@@ -458,6 +535,139 @@ impl SafetensorsDir {
         Ok(true)
     }
 
+    /// The layout reads' O_DIRECT weight read (`hf_v41::read_expert_hf_layout`): striped over the mirror with
+    /// `V41_EXPERT_MIRROR_LAYOUT=1` (static, box 1; share `V41_EXPERT_MIRROR_FRAC`), else exactly `read_range_into_direct`.
+    pub fn read_range_into_direct_layout(&self, t: &StTensor, byte_off: u64, dst: &mut [u8]) -> eyre::Result<bool> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("V41_EXPERT_MIRROR_LAYOUT").as_deref() == Ok("1"));
+        if *ON {
+            self.read_range_into_direct_mirrored(t, byte_off, dst, crate::hf_v41::expert_mirror_frac())
+        } else {
+            self.read_range_into_direct(t, byte_off, dst)
+        }
+    }
+
+    /// `read_range_into_direct` across TWO drives (box 1, owner 10-12: "the e100 primary, what is striped stays striped"):
+    /// the outward-rounded, 4096-aligned span is cut at `1 - mirror_frac` of its length (aligned); the head is read from
+    /// the primary handle and the tail from the mirror (`V41_EXPERT_MIRROR_DIR`) CONCURRENTLY, into the same aligned
+    /// bounce buffer, then the requested subrange is copied out. No mirror for this shard, `mirror_frac <= 0`, or a span
+    /// under two blocks -> exactly `read_range_into_direct`; `mirror_frac >= 1` reads it all from the mirror.
+    pub fn read_range_into_direct_mirrored(&self, t: &StTensor, byte_off: u64, dst: &mut [u8], mirror_frac: f32) -> eyre::Result<bool> {
+        const A: u64 = 4096;
+        let mirror = self.mirror_files.get(t.shard).and_then(|m| m.as_ref());
+        let Some(Some(file)) = self.direct_files.get(t.shard) else {
+            return Ok(false);
+        };
+        let Some(mirror) = mirror else {
+            return self.read_range_into_direct(t, byte_off, dst);
+        };
+        if mirror_frac <= 0.0 || dst.is_empty() {
+            return self.read_range_into_direct(t, byte_off, dst);
+        }
+        let end = byte_off.checked_add(dst.len() as u64).ok_or_else(|| eyre!("{}: range overflow", t.name))?;
+        if end > t.len {
+            return Err(eyre!("{}: range [{byte_off},{end}) exceeds tensor length {}", t.name, t.len));
+        }
+        let abs = t.offset + byte_off;
+        let lo = abs & !(A - 1);
+        let hi = (abs + dst.len() as u64 + A - 1) & !(A - 1);
+        let span = (hi - lo) as usize;
+        if span < 2 * A as usize {
+            return self.read_range_into_direct(t, byte_off, dst);
+        }
+        let head = (abs - lo) as usize;
+        let need = head + dst.len();
+        // The primary's share, rounded to a block; the mirror reads the rest (up to `need`; a short read past EOF on the
+        // shard's last tensor is fine once the requested bytes are in, as in `read_range_into_direct`).
+        let frac = mirror_frac.min(1.0) as f64;
+        let cut = (((span as f64) * (1.0 - frac)) as u64 / A * A).min(span as u64) as usize;
+        struct Aligned(*mut u8, std::alloc::Layout);
+        impl Drop for Aligned {
+            fn drop(&mut self) {
+                // SAFETY: allocated with this exact layout below.
+                unsafe { std::alloc::dealloc(self.0, self.1) }
+            }
+        }
+        let layout = std::alloc::Layout::from_size_align(span, A as usize).map_err(|e| eyre!("{}: bad direct layout: {e}", t.name))?;
+        // SAFETY: span >= 2A > 0, valid layout.
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if ptr.is_null() {
+            return Err(eyre!("{}: direct bounce alloc of {span} failed", t.name));
+        }
+        let guard = Aligned(ptr, layout);
+        // SAFETY: `ptr` owns `span` bytes for the lifetime of `guard`.
+        let buf = unsafe { std::slice::from_raw_parts_mut(guard.0, span) };
+        let (a, b) = buf.split_at_mut(cut);
+        let read_part = |f: &std::fs::File, part: &mut [u8], at: u64, want: usize, which: &str| -> eyre::Result<()> {
+            let mut got = 0usize;
+            while got < want {
+                let n = f.read_at(&mut part[got..], at + got as u64).wrap_err_with(|| {
+                    format!("O_DIRECT {which} pread at {} in {} for {}", at + got as u64, self.shard_names[t.shard], t.name)
+                })?;
+                if n == 0 {
+                    return Err(eyre!("{}: O_DIRECT {which} short read at {}: got {got} of {want}", t.name, at + got as u64));
+                }
+                got += n;
+            }
+            Ok(())
+        };
+        let want_a = need.min(cut);
+        let want_b = need.saturating_sub(cut);
+        // HEDGED head (`V41_EXPERT_HEDGE_MS`, `crate::hedge`): the primary's share on its own detached thread into an
+        // OWNED pooled buffer; past the deadline the same range is read from the mirror too. The winner's buffer is
+        // copied STRAIGHT into `dst` (in place of the bounce's head), so the hedge adds no copy.
+        // Only on a DECODE-critical thread (`hedge::critical_scope`, the pager's decode `ensure` readers).
+        let hedge = crate::hedge::expert_hedge_here().filter(|_| want_a > 0);
+        let read_head = |a: &mut [u8]| -> eyre::Result<Option<crate::hedge::Pooled>> {
+            let Some(d) = hedge else { return read_part(file, a, lo, want_a, "primary").map(|()| None) };
+            let (pf, mf) = (file.clone(), mirror.clone());
+            let (len, name) = (a.len(), format!("{} ({})", t.name, self.shard_names[t.shard]));
+            let n2 = name.clone();
+            let primary = move |_: usize| -> eyre::Result<crate::hedge::Pooled> {
+                crate::hedge::test_primary_delay();
+                let mut b = crate::hedge::EXPERT_BUFS.take(len)?;
+                crate::hedge::read_direct_exact(&pf, &mut b.as_mut_slice()[..len], lo, want_a).wrap_err_with(|| format!("hedged primary read of {name}"))?;
+                Ok(b)
+            };
+            let mirror_read = move |_: usize| -> eyre::Result<crate::hedge::Pooled> {
+                let mut b = crate::hedge::EXPERT_BUFS.take(len)?;
+                crate::hedge::read_direct_exact(&mf, &mut b.as_mut_slice()[..len], lo, want_a).wrap_err_with(|| format!("hedged mirror read of {n2}"))?;
+                Ok(b)
+            };
+            let (mut got, _) = crate::hedge::hedged(1, d, std::sync::Arc::new(primary), std::sync::Arc::new(mirror_read), &crate::hedge::EXPERT)?;
+            Ok(Some(got.pop().expect("one chunk")))
+        };
+        let (ra, rb) = std::thread::scope(|sc| {
+            let hb = (want_b > 0).then(|| sc.spawn(|| read_part(mirror, b, lo + cut as u64, want_b, "mirror")));
+            let ra = if want_a > 0 { read_head(a) } else { Ok(None) };
+            let rb = hb.map_or(Ok(()), |h| h.join().unwrap_or_else(|_| Err(eyre!("mirror reader panicked"))));
+            (ra, rb)
+        });
+        let hedged_head = ra?;
+        rb?;
+        match hedged_head {
+            None => dst.copy_from_slice(&buf[head..head + dst.len()]),
+            Some(p) => {
+                // span[head, split) from the hedged head (it holds span[0, want_a), want_a >= split), the rest from the
+                // bounce's tail.
+                let end = head + dst.len();
+                let split = cut.clamp(head, end);
+                let n1 = split - head;
+                dst[..n1].copy_from_slice(&p.as_slice()[head..split]);
+                dst[n1..].copy_from_slice(&buf[split..end]);
+            }
+        }
+        Ok(true)
+    }
+
+    /// HEDGED READS (`crate::hedge`): OWNED handles for shard `shard` -- the primary's BUFFERED handle (shared) and
+    /// the mirror's O_DIRECT handle -- that detached hedge threads can keep past the caller. `None` without a mirror
+    /// for this shard: the same handle every other mirror read uses, so it exists only when `crate::mirror_check`
+    /// accepted the shard at open (identity, size, header, sampled data).
+    pub fn hedge_handles(&self, shard: usize) -> eyre::Result<Option<(std::sync::Arc<File>, std::sync::Arc<File>)>> {
+        let primary = self.files.get(shard).ok_or_else(|| eyre!("hedge: no shard {shard}"))?;
+        Ok(self.mirror_files.get(shard).cloned().flatten().map(|m| (primary.clone(), m)))
+    }
+
     /// Tell the kernel this tensor's byte range is read RANDOMLY, so it stops
     /// issuing readahead for it.
     ///
@@ -580,9 +790,22 @@ impl SafetensorsDir {
         matches!(self.mirror_files.get(shard), Some(Some(_)))
     }
 
-    /// Every shard has a usable mirror handle (same name, same size, O_DIRECT).
+    /// Every shard has a usable mirror handle (same name, verified a copy by `crate::mirror_check`, O_DIRECT).
     pub fn mirror_complete(&self) -> bool {
         !self.mirror_files.is_empty() && self.mirror_files.iter().all(|m| m.is_some())
+    }
+
+    /// Every shard holding a ROUTED-EXPERT tensor (`.ffn.experts.` in its name) has a verified mirror handle: what a
+    /// mirror-only expert read (box 2's `route=urgency`) needs. A partial mirror without the expert-free shards (the
+    /// Engram tables) qualifies; `false` when no shard holds an expert.
+    pub fn mirror_covers_experts(&self) -> bool {
+        let mut need = vec![false; self.mirror_files.len()];
+        for t in self.tensors.values() {
+            if t.name.contains(".ffn.experts.") {
+                need[t.shard] = true;
+            }
+        }
+        need.iter().any(|&n| n) && need.iter().zip(&self.mirror_files).all(|(&n, m)| !n || m.is_some())
     }
 
     /// `read_range_into_direct_padded`, with the range split at a 4096-aligned

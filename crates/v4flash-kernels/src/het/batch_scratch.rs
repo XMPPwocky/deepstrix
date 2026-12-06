@@ -239,6 +239,65 @@ fn check_rows(who: &str, rows: usize) -> eyre::Result<()> {
 /// Costs 3 slots * 128 rows * N_EMBD * 4 B ~= 11 MB.
 pub const MTP_CAP_ROWS: usize = 128;
 
+/// Which call dispatches a deferred shared expert (`V41_DGPU_SX_DEFER`): the call the decode chain
+/// (or, under `V41_PREFILL_PRESUBMIT`, `pre_moe_prep`) would have made in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SxKind {
+    /// Fusion group G4: `issue_g4` (input quantize + the late FFN mixes + the GEMVs).
+    G4,
+    /// `issue_shared_expert_prefill(.., deferred = false)` (the chain's own position).
+    Chain,
+    /// `issue_shared_expert_prefill(.., deferred = true)` (`V41_PREFILL_PRESUBMIT`: after the submit).
+    Presubmit,
+}
+
+/// A lane-layer's shared expert the decode chain left for the ready-first driver to DISPATCH later
+/// on the same stream (`V41_DGPU_SX_DEFER`): flushed right after another lane's chain is enqueued,
+/// or when the driver has nothing to do and the dGPU stream has drained, or right before this lane's
+/// Post (its combine reads `ffn_shared`). Never launched at the driver's exit: a normal end has none
+/// left (asserted), an error exit DROPS it (the step is discarded).
+/// Everything it reads is per-lane (`ffn_input_norm`; G4 also `after_attn_hc`) and stays unwritten
+/// until this lane's next chain; its shared-scratch temporaries are written before they are read
+/// inside the dispatch itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SxPending {
+    /// `DgpuLayerWeights::layer_idx` of the chain that deferred it.
+    pub layer: i32,
+    pub b: u32,
+    pub kind: SxKind,
+    /// The chain's `dump_pos`, passed to the dispatch unchanged.
+    pub dump_pos: u32,
+    /// The chain's `cap_ok` (stage_b's `g.shared_expert` accounting only: the flush launches direct).
+    pub cap_ok: bool,
+    /// The ONE read of `V41_MS_GRAPHS` the deferral decision used (`sx_defer_here` requires it
+    /// false); the flush asserts it and launches DIRECT whatever the live value is by then.
+    pub graphs_at_defer: bool,
+}
+
+/// A combine `forward_layer_post_moe_v2` deferred into the next layer's `g6_boundary` launch
+/// (fusion group G6). Everything else it needs is in the lane's scratch: `ffn_moe_recv`,
+/// `ffn_shared`, `after_attn_hc`, `split`, and box 2's partial per `remote`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct G6Pending {
+    /// The layer whose combine it is (the launch belongs to `layer + 1`'s chain).
+    pub layer: i32,
+    pub b: u32,
+    pub remote: G6PendingRemote,
+}
+
+/// Where a deferred combine's box-2 partial is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum G6PendingRemote {
+    /// No box-2 partial this lane-layer (the `_add` combine: the shared expert alone).
+    None,
+    /// In `remote_ffn_moe_pin` (host): the launch reads it zero-copy, then records
+    /// `remote_upload_done` on `de.compute`.
+    Pinned,
+    /// Uploaded to `remote_ffn_moe` on the dGPU's upload stream (`de.up`) at the Post, which also
+    /// queued `de.compute`'s wait on `remote_upload_done`.
+    Device,
+}
+
 pub struct BatchDgpuScratch {
     /// Row capacity every B-scaled buffer was sized for. Callers must
     /// never run a batch larger than this through the scratch.
@@ -280,8 +339,17 @@ pub struct BatchDgpuScratch {
     /// lanes / ready-first) runs the other lane's layer 20 in between. In the
     /// shared scratch, lane A's row i was masked with lane B's row i -- another
     /// STREAM's blocks and threshold in the arena -- on 16 of 40 layers.
-    pub candidate_block_score: DeviceBuffer<f32>,
+    ///
+    /// 2026-10-15: the lane carries KEEP BITS (`[rows, ceil(n_blocks(MAX_KEYS) / 32)]` u32, 1/32 of the f32 block
+    /// scores: 191 MB per 1024-row lane at --ctx 368640, 537 MB at 1M, now 6 / 17 MB); the block scores are a
+    /// transient of layer 20's build (`BatchDgpuShared::cand_block_score`). Zeroed at alloc so the prefill loan pins
+    /// it to its pool (written = must persist): the bits outlive a loan end between layer 20 and 24-36.
+    pub candidate_bits: DeviceBuffer<u32>,
     pub candidate_threshold: DeviceBuffer<u32>,
+    /// Host: each row's reachable count at the layer-20 build that wrote `candidate_bits` (empty = no build on this
+    /// lane yet). The masks at 24-36 assert their rows' counts do not exceed it: past the build's blocks the bits are
+    /// 0 / stale, so a deeper mask row would silently lose blocks (review r1 S2).
+    pub candidate_built_n: Vec<u32>,
 
     /// `[B, HC_DIM]` — per-token residual (cross-layer flow).
     pub residual: DeviceBuffer<f32>,
@@ -455,6 +523,21 @@ pub struct BatchDgpuScratch {
     /// this layer; the FFN combine must wait `hc_mixes_ffn` before `hc_post`
     /// reads `split`.
     pub mhc_ffn_split_pending: bool,
+    /// Fusion group G6 (`V41_DGPU_G6_BOUNDARY`): the ready-first driver's Post sets this when the
+    /// lane's next call is its `pre_moe_chain` of the next layer: `Some(layer)` (consumed by the Post).
+    pub g6_allow: Option<i32>,
+    /// Fusion group G6: the FFN combine the Post DEFERRED into the next layer's pre-attn mHC launch
+    /// (`g6_boundary`). Taken by that `pre_moe_chain` (fused, or flushed as the old combine when the
+    /// fused path does not apply there); dropped when stale (an aborted step).
+    pub g6_pending: Option<G6Pending>,
+    /// `V41_DGPU_SX_DEFER`: set by the ready-first driver for the duration of a step to the step's
+    /// ONE sample of the live knob (reset at its exit, whatever the outcome; pending entries are
+    /// dropped on an error exit; a step start with it still set is an error): this lane's chain
+    /// may leave its shared expert in `sx_pending`.
+    /// No other driver sets it.
+    pub sx_defer: bool,
+    /// The shared expert this lane's chain deferred (see [`SxPending`]); `None` outside a step.
+    pub sx_pending: Option<SxPending>,
     /// Request in flight on the remote shard for this lane's layer.
     ///
     /// Submitted in pre-MoE and awaited in POST-MoE, so box 2 computes its half
@@ -528,7 +611,7 @@ pub const MHC_SPLIT_MAX_ROWS: u32 = 16;
 ///   is next written in P2 of the following layer.
 /// * **R3** (`r3_arena`): `indexer_q` (written P5i matvec_q, last read by
 ///   the indexer score kernel) and `indexer_topk_scratch` (written by the
-///   topk kernel that runs after the score kernel). Both at offset 0.
+///   topk kernel that runs after the score kernel). Side by side since 2026-10-15 (row blocks: a block's top-k must not clobber the next block's Q).
 ///
 /// ~629 MiB at rows=512: attn_active_comp_kv 256, attn_scores 128, R1
 /// arena 96.5, q_normed/R2 64, attn_cur / attn_input_norm / ffn_cur 8
@@ -628,6 +711,9 @@ pub struct BatchDgpuShared {
     // ---- KV chain (P3 → P4 kv_append) ----
     pub kv_raw: DeviceBuffer<f32>,
     pub kv_normed: DeviceBuffer<f32>,
+    /// `V41_DGPU_QKV_FRONT`: the work-group ticket of `QkvFront::launch_a` (one u32, 0 between
+    /// launches; this scratch set's launches are serial on one stream).
+    pub qkv_front_ticket: DeviceBuffer<u32>,
     /// Scratch ring (≥ `SWA_WINDOW * N_HEAD_DIM`) used by the post-chunk
     /// SWA-eviction pass (P5e). After a prefill chunk leaves the cache
     /// holding `n_raw_during_chunk > SWA_WINDOW` rows in the oversized
@@ -687,7 +773,7 @@ pub struct BatchDgpuShared {
     pub verify_partials: DeviceBuffer<f32>,
     // ---- CSA indexer per-token scratch (P5i) ----
     /// `[B, N_INDEXER_HEAD * N_INDEXER_HEAD_DIM]` — per-token indexer Q
-    /// (matvec(attn_q_b) output, then RoPE + QAT in place). R3 view @0:
+    /// (matvec(attn_q_b) output, then RoPE + QAT in place). R3 view, first:
     /// written by matvec_q, last read by the indexer score kernel (P5i).
     pub indexer_q: DeviceBuffer<f32>,
     /// f16 copy of `indexer_q` for the GEMM-shaped score kernel (2026-09-08),
@@ -696,6 +782,10 @@ pub struct BatchDgpuShared {
     /// per-token flag for the threshold top-k fast path (2026-09-08): 1 = selected,
     /// 0 = fall through to the bitonic chain. `[rows]` u32.
     pub indexer_topk_done: DeviceBuffer<u32>,
+    /// Layer 20's candidate block scores, a transient of `CandidateBlocks::launch_build_bits` (the lane's
+    /// `candidate_bits` carry the cut to 24-36). Row block `r` at `r * n_blocks(pitch)`; a budget
+    /// (`cand_block_score_len`) the batched indexer's row blocks fit. 1 element when the pool is off.
+    pub cand_block_score: DeviceBuffer<f32>,
     /// `[B, N_INDEXER_HEAD]` — per-token head_weights (matvec(proj)
     /// output, post-scale).
     pub indexer_head_weights: DeviceBuffer<f32>,
@@ -708,8 +798,8 @@ pub struct BatchDgpuShared {
     /// read by the gather (both P5i). 1 MiB at rows=512.
     pub indexer_selected: DeviceBuffer<i32>,
     /// `[B, (max_chunks + n_groups) * INDEXER_TOP_K]` — batched bitonic
-    /// topk per-chunk candidates scratch (two-level tree merge). R3 view
-    /// @0: written + read only inside the topk launch (P5i), which runs
+    /// topk per-chunk candidates scratch (two-level tree merge). R3 view after indexer_q:
+    /// written + read only inside the topk launch (P5i), which runs
     /// after the score kernel's last read of `indexer_q`.
     pub indexer_topk_scratch: DeviceBuffer<u32>,
     /// `[B]` — per-token n_index_comp uploaded once per ratio==4 layer
@@ -753,6 +843,13 @@ pub struct BatchDgpuShared {
     pub low: DeviceBuffer<f32>,
     pub heads_xq: DeviceBuffer<i8>,
     pub heads_xscale: DeviceBuffer<f32>,
+    /// `V41_ATTN_G3`'s heads quantize destinations: R1 views at offset 0 (the `heads` region, which
+    /// G3 does not write). NOT the R2 `heads_xq` / `heads_xscale`: those live inside `q_normed`, which
+    /// the G3 attention launch is still reading in other work-groups while it writes its epilogue.
+    pub g3_heads_xq: DeviceBuffer<i8>,
+    pub g3_heads_xscale: DeviceBuffer<f32>,
+    /// 1 KB of zeros: the row G3's key table points invalid keys at.
+    pub g3_zero_row: DeviceBuffer<u16>,
     pub low_xq: DeviceBuffer<i8>,
     pub low_xscale: DeviceBuffer<f32>,
     pub attn_out: DeviceBuffer<f32>,
@@ -952,6 +1049,9 @@ pub struct BatchIgpuScratch {
     /// (`V41_REMOTE_ADDR`), like the `remote_xq_lane` it receives.
     pub xq_recv: Option<DeviceBuffer<u8>>,
     pub ffn_moe: DeviceBuffer<f32>,
+    /// Box-1 LATE prefill reads (docs/v41/PREFILL_COLD_ASYNC_DESIGN.md): the late MoE pass's output, swapped in for
+    /// `ffn_moe` while it runs, then added onto it. Allocated on first use, like `ffn_moe`.
+    pub late_moe: Option<DeviceBuffer<f32>>,
     pub d_selected: DeviceBuffer<i32>,
     pub d_ew: DeviceBuffer<f32>,
     /// By-expert MoE: per-expert pick count built by the group_builder
@@ -1040,6 +1140,7 @@ impl BatchIgpuScratch {
                 None
             },
             ffn_moe: DeviceBuffer::new(id, b * N_EMBD as usize)?,
+            late_moe: None,
             d_selected: DeviceBuffer::new(id, b * N_EXPERT_USED as usize)?,
             d_ew: DeviceBuffer::new(id, b * N_EXPERT_USED as usize)?,
             group_count: DeviceBuffer::new(id, N_EXPERT as usize)?,
@@ -1187,8 +1288,53 @@ fn indexer_scratch_keys() -> usize {
         0
     }
 }
+/// `indexer_scores` f32 elements (2026-10-15). Was `rows x ATTN_MIXED_MAX_KEYS` -- 1.5 GB at 1024 lane rows and
+/// --ctx 368640, growing 4 KB per token of cap -- because every launch used the cap as its row pitch. The batched
+/// indexer now pitches each launch at its widest row ([`indexer_scores_stride`]) and goes in row blocks when
+/// `rows x pitch` does not fit ([`indexer_block_rows`]), so this is a BUDGET: what the R1 union already holds for its
+/// other members, at least [`INDEXER_SCORES_BUDGET_BYTES`] and one 8-row gemm group at the widest possible pitch, never
+/// more than the old `rows x cap`.
 fn indexer_scores_len(rows: usize) -> usize {
-    rows * indexer_scratch_keys()
+    let keys = indexer_scratch_keys();
+    if keys == 0 {
+        return 0;
+    }
+    let others = [flat_len(rows), q_len(rows), BatchDgpuHotScratch::r1_view_bytes(rows) / 4].into_iter().max().unwrap();
+    let floor = (INDEXER_SCORES_BUDGET_BYTES / 4).max(8 * indexer_scores_stride(keys as u32) as usize);
+    (rows * keys).min(others.max(floor))
+}
+/// Minimum `indexer_scores` budget: one block covers `b x pitch <= 16M` keys, i.e. a 16-row decode step to the full 1M
+/// (prefill sets get more: their R1 union already holds `q`, 134 MB at 1024 rows = a 512-row unit to ~65K keys: ~65K context at the ratio-1 layers, ~131K at ratio 2).
+pub const INDEXER_SCORES_BUDGET_BYTES: usize = 64 << 20;
+/// Row pitch of one batched indexer launch: its widest row (`n_idx_max`) rounded up to the gemm's 64-row K tile
+/// (`ISG_TILE_ROWS`; also keeps rows 16-B aligned for the float4 top-k select). Every kernel of the launch (score,
+/// candidate build / mask, top-k) takes it as `n_idx_stride` and reads / writes nothing past it.
+pub fn indexer_scores_stride(n_idx_max: u32) -> u32 {
+    n_idx_max.max(1).next_multiple_of(64)
+}
+/// `V41_IDX_BLOCK_ROWS_MAX` (STATIC; unset / 0 = no cap): caps the batched indexer's rows per block. A GATE knob
+/// (review r1 S1): it drives the multi-block path through the production code at any context, where the selection
+/// must not change; production never sets it (the budgets split only at deep contexts).
+pub fn idx_block_rows_max() -> usize {
+    static V: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("V41_IDX_BLOCK_ROWS_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(usize::MAX)
+    });
+    *V
+}
+/// Rows per block for `b` rows given the block-local buffers as `(capacity, per_row)` element counts (the scores at
+/// the launch pitch, the top-k scratch at its ladder, the candidate block scores at their block count; `per_row` 0 =
+/// no bound): all of them when every buffer fits, else as many whole 8-token gemm groups as fit them all. An error
+/// (the caller's layer fails, no partial selection) when not even one row fits: the buffers are sized so that cannot
+/// happen below the cap.
+pub fn indexer_block_rows(b: usize, bounds: &[(usize, usize)]) -> Result<usize, String> {
+    let fit = bounds.iter().map(|&(cap, per_row)| cap.checked_div(per_row).unwrap_or(usize::MAX)).min().unwrap_or(usize::MAX);
+    if fit == 0 {
+        return Err(format!("indexer row block: no buffer of {bounds:?} (capacity, per row) holds one row"));
+    }
+    if fit >= b {
+        return Ok(b.max(1));
+    }
+    Ok(if fit >= 8 { fit / 8 * 8 } else { fit })
 }
 fn indexer_q_len(rows: usize) -> usize {
     rows * (N_INDEXER_HEAD * N_INDEXER_HEAD_DIM) as usize
@@ -1201,10 +1347,37 @@ fn indexer_topk_scratch_len(rows: usize) -> usize {
     // walks (`indexer::topk_merge_levels`). It used to hardcode exactly two
     // levels here and in `scratch.rs` and a third time in the launcher; the
     // launcher then hard-errored past 262,144 compressed positions, mid-layer.
-    let per_row: u32 = crate::indexer::topk_merge_levels(ATTN_MIXED_MAX_KEYS, INDEXER_TOP_K)
-        .iter()
-        .sum();
-    rows * per_row as usize
+    //
+    // 2026-10-15: a BUDGET, like `indexer_scores_len` (rows x the ladder at the cap was 222 MB at 1024 lane rows and
+    // --ctx 368640, 614 MB at 1M): the batched indexer's row blocks also fit this ([`indexer_block_rows`] with
+    // [`indexer_topk_scratch_per_row`] at the launch's own widest row). At least what R3 holds for `indexer_q` and
+    // [`INDEXER_TOPK_BUDGET_BYTES`], and one 8-row group at the cap; never more than the old size.
+    let per_row = indexer_topk_scratch_per_row(ATTN_MIXED_MAX_KEYS);
+    let floor = indexer_q_len(rows).max(INDEXER_TOPK_BUDGET_BYTES / 4).max(8 * per_row);
+    (rows * per_row).min(floor)
+}
+/// Keep-bit words per row of the lane's candidate bits: the cap's blocks, 32 a word. A constant row pitch (layer 20
+/// writes, 24-36 read at the same pitch whatever each launch's score pitch).
+pub fn candidate_bit_words() -> usize {
+    crate::candidate_blocks::CandidateBlocks::n_bit_words(ATTN_MIXED_MAX_KEYS) as usize
+}
+/// `BatchDgpuShared::cand_block_score` f32: layer 20's block scores, a transient of the build (the bits carry the cut).
+/// A budget like `indexer_scores_len`: [`CAND_SCORE_BUDGET_BYTES`] and one 8-row group at the cap, never more than
+/// `rows x n_blocks(cap)`; row blocks fit it at the launch's own block count.
+fn cand_block_score_len(rows: usize) -> usize {
+    if !crate::het::forward_layer::candidate_pool_enabled() {
+        return 1;
+    }
+    let nb = crate::candidate_blocks::CandidateBlocks::n_blocks(ATTN_MIXED_MAX_KEYS) as usize;
+    (rows * nb).min((CAND_SCORE_BUDGET_BYTES / 4).max(8 * nb))
+}
+/// Minimum block-score budget: one block covers a 512-row unit to ~500K keys.
+pub const CAND_SCORE_BUDGET_BYTES: usize = 32 << 20;
+/// Minimum top-k merge scratch budget: one block covers a 512-row unit to ~100K keys.
+pub const INDEXER_TOPK_BUDGET_BYTES: usize = 32 << 20;
+/// u32 the batched top-k's merge ladder needs PER ROW at `n_idx_max` (`indexer::topk_merge_levels`, summed).
+pub fn indexer_topk_scratch_per_row(n_idx_max: u32) -> usize {
+    crate::indexer::topk_merge_levels(n_idx_max.max(1), INDEXER_TOP_K).iter().map(|&n| n as usize).sum()
 }
 
 /// R1 arena byte size: the largest of its offset-0 members and the hot
@@ -1223,9 +1396,10 @@ pub fn r1_arena_bytes(rows: usize) -> usize {
     .unwrap()
 }
 
-/// R3 arena byte size: max(indexer_q, indexer_topk_scratch).
+/// R3 arena byte size: indexer_q + indexer_topk_scratch (side by side).
 pub fn r3_arena_bytes(rows: usize) -> usize {
-    align256(indexer_q_len(rows) * 4).max(align256(indexer_topk_scratch_len(rows) * 4))
+    // Side by side, not a union (2026-10-15): see the carve in `alloc_rows_ctx_opts`.
+    align256(indexer_q_len(rows) * 4) + align256(indexer_topk_scratch_len(rows) * 4)
 }
 
 impl BatchDgpuScratch {
@@ -1265,12 +1439,11 @@ impl BatchDgpuScratch {
             indexer_nsparse_saved: { let mut z = mk_i32(1)?; z.fill_zero()?; z },
             dump_layer_pos: u64::MAX,
             indexer_saved_store: -1,
-            candidate_block_score: if crate::het::forward_layer::candidate_pool_enabled() {
-                DeviceBuffer::new(
-                    id,
-                    b * (crate::attention::ATTN_MIXED_MAX_KEYS as usize)
-                        .div_ceil(crate::config::CANDIDATE_BLOCK_SIZE as usize),
-                )?
+            candidate_built_n: Vec::new(),
+            candidate_bits: if crate::het::forward_layer::candidate_pool_enabled() {
+                let mut z = DeviceBuffer::new(id, b * candidate_bit_words())?;
+                z.fill_zero()?;
+                z
             } else {
                 DeviceBuffer::new(id, 1)?
             },
@@ -1385,6 +1558,10 @@ impl BatchDgpuScratch {
             },
             remote_upload_pending: false,
             mhc_ffn_split_pending: false,
+            g6_allow: None,
+            g6_pending: None,
+            sx_defer: false,
+            sx_pending: None,
             remote_ticket: None,
             remote_late: false,
             ev_req: [f64::NAN; 9],
@@ -1640,17 +1817,36 @@ impl BatchDgpuShared {
         let q = Carver::new(&r1_arena).take::<f32>(q_len(rows));
         let indexer_scores = Carver::new(&r1_arena).take::<f32>(indexer_scores_len(rows));
         let heads = Carver::new(&r1_arena).take::<f32>(q_len(rows));
+        // `V41_ATTN_G3` outputs share `heads`' R1 lifetime (P5a -> P6) and region.
+        let (g3_heads_xq, g3_heads_xscale) = {
+            let mut c = Carver::new(&r1_arena);
+            let xq = c.take::<i8>(b * Q_FLAT as usize);
+            let xs = c.take::<f32>(b * BLOCKS_GROUPED_OUT as usize);
+            debug_assert!(c.off <= q_len(rows) * 4);
+            (xq, xs)
+        };
+        let g3_zero_row = {
+            let mut z: DeviceBuffer<u16> = DeviceBuffer::new(id, N_HEAD_DIM as usize)?;
+            z.copy_from_host(&vec![0u16; N_HEAD_DIM as usize])?;
+            z
+        };
         let hot = if hot_scratch_wanted() {
             Some(BatchDgpuHotScratch::alloc(id, rows, &r1_arena)?)
         } else {
             None
         };
 
-        // ---- R3 arena: indexer_q / indexer_topk_scratch @0.
+        // ---- R3 arena: indexer_q, then indexer_topk_scratch.
         let r3_arena: DeviceBuffer<u8> = DeviceBuffer::new(id, r3_arena_bytes(rows))?;
-        let indexer_q = Carver::new(&r3_arena).take::<f32>(indexer_q_len(rows));
-        let indexer_topk_scratch =
-            Carver::new(&r3_arena).take::<u32>(indexer_topk_scratch_len(rows));
+        // indexer_q, THEN the top-k scratch (2026-10-15; they were both @0): under row blocks a block's top-k runs
+        // before the next block's score reads its rows of the f32 Q (the mw kernels; the gemm reads indexer_q16).
+        let (indexer_q, indexer_topk_scratch) = {
+            let mut c = Carver::new(&r3_arena);
+            let q = c.take::<f32>(indexer_q_len(rows));
+            let t = c.take::<u32>(indexer_topk_scratch_len(rows));
+            debug_assert!(c.off <= r3_arena.len());
+            (q, t)
+        };
 
         // ---- R2: out-proj temporaries carved from q_normed (dead from
         // P5a's last read until the next layer's P2 write).
@@ -1706,6 +1902,11 @@ impl BatchDgpuShared {
 
             kv_raw: mk_f32(N_HEAD_DIM as usize)?,
             kv_normed: mk_f32(N_HEAD_DIM as usize)?,
+            qkv_front_ticket: {
+                let mut c = DeviceBuffer::<u32>::new(id, 1)?;
+                c.fill_zero()?;
+                c
+            },
             // rows*N_HEAD_DIM ≥ SWA_WINDOW*N_HEAD_DIM for any rows ≥ 128;
             // the eviction pass copies at most SWA_WINDOW rows through it.
             kv_ring_scratch: DeviceBuffer::new(
@@ -1730,9 +1931,16 @@ impl BatchDgpuShared {
             //
             // Doubled when DEEPSTRIX_F32_SCORES=1 so the f32-scores
             // kernel pair has the headroom it needs.
+            // Only `V41_VERIFY_DECODE_ATTN` (a debug instrument) reads it; at N_HEAD x the cap f32 it was 94 MB of
+            // idle dGPU at --ctx 368640 (270 MB at 1M) whenever the instrument is off. The instrument errors on the
+            // 1-element stub (`forward_prefill`), so allocating on its flag cannot be wrong silently.
             verify_scores: DeviceBuffer::new(
                 id,
-                if with_verify { N_HEAD as usize * crate::attention::ATTN_MIXED_MAX_KEYS as usize } else { 1 },
+                if with_verify && super::forward_prefill::verify_decode_attn() {
+                    N_HEAD as usize * crate::attention::ATTN_MIXED_MAX_KEYS as usize
+                } else {
+                    1
+                },
             )?,
             verify_inv: DeviceBuffer::new(id, N_HEAD as usize)?,
             verify_partials: DeviceBuffer::new(
@@ -1755,6 +1963,7 @@ impl BatchDgpuShared {
             // Batched IndexerTopk selected: [B, top_k] = 1 MiB at rows=512.
             indexer_selected: DeviceBuffer::new(id, b * INDEXER_TOP_K as usize)?,
             indexer_topk_scratch,
+            cand_block_score: DeviceBuffer::new(id, cand_block_score_len(rows))?,
             n_index_comp_per_b: DeviceBuffer::new(id, b)?,
             // Dense per-token top-K gather target — only ever written by the
             // CSA gather, which cannot run when no layer is gathered.
@@ -1795,6 +2004,9 @@ impl BatchDgpuShared {
             low,
             heads_xq,
             heads_xscale,
+            g3_heads_xq,
+            g3_heads_xscale,
+            g3_zero_row,
             low_xq,
             low_xscale,
             attn_out,

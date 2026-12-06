@@ -16,6 +16,10 @@ v4flash_kernels::knobs! {
     /// Default off: it is served without them and a warning names them (client
     /// presets send `top_k: 40` / `repetition_penalty: 1.1` on every request).
     pub static API_STRICT = Knob::flag("V41_API_STRICT", false);
+    // ---- host power profile (static)
+    /// `V41_POWER_SIGNAL` (default on): tell `deepstrix-powerd` when the hub is busy / idle (`power.rs`); without a
+    /// daemon on `/run/deepstrix-power/sock` it does nothing.
+    pub static POWER_SIGNAL = Knob::flag("V41_POWER_SIGNAL", true);
     // ---- multistream: scheduler and arena (static)
     /// `V41_MULTISTREAM` (`1|on`): the multistream scheduler.
     pub static MULTISTREAM = Knob::flag("V41_MULTISTREAM", false);
@@ -42,15 +46,27 @@ v4flash_kernels::knobs! {
     /// = `V41_MS_KV_GROW`.
     pub static MS_KV_SPARE = Knob::int("V41_MS_KV_SPARE", 0, 0, MAX);
     /// `V41_MS_PREFILL_BURST_MS` (default 120000): `Sched::burst_budget`.
-    pub static MS_PREFILL_BURST_MS = Knob::int("V41_MS_PREFILL_BURST_MS", 120_000, 0, MAX);
+    pub static MS_PREFILL_BURST_MS = Knob::int("V41_MS_PREFILL_BURST_MS", 120_000, 0, MAX).live();
     /// `V41_MS_PREFILL_BURST_MIN_MS` (default 10000).
-    pub static MS_PREFILL_BURST_MIN_MS = Knob::int("V41_MS_PREFILL_BURST_MIN_MS", 10_000, 0, MAX);
+    pub static MS_PREFILL_BURST_MIN_MS = Knob::int("V41_MS_PREFILL_BURST_MIN_MS", 10_000, 0, MAX).live();
     /// `V41_MS_DECODE_BURST_MS` (default 30000).
-    pub static MS_DECODE_BURST_MS = Knob::int("V41_MS_DECODE_BURST_MS", 30_000, 0, MAX);
+    pub static MS_DECODE_BURST_MS = Knob::int("V41_MS_DECODE_BURST_MS", 30_000, 0, MAX).live();
     /// `V41_MS_DECODE_BURST_MIN_MS` (default 3000).
-    pub static MS_DECODE_BURST_MIN_MS = Knob::int("V41_MS_DECODE_BURST_MIN_MS", 3_000, 0, MAX);
+    pub static MS_DECODE_BURST_MIN_MS = Knob::int("V41_MS_DECODE_BURST_MIN_MS", 3_000, 0, MAX).live();
     /// `V41_MS_BURST_SCALE` (`1`): scale the bursts by load.
-    pub static MS_BURST_SCALE = Knob::flag("V41_MS_BURST_SCALE", false);
+    pub static MS_BURST_SCALE = Knob::flag("V41_MS_BURST_SCALE", false).live();
+    /// `V41_MS_PREEMPT` (default off; LIVE): preempt the decode phase for FRESH prefill work -- a capped INTERRUPT
+    /// charged to neither burst (docs/v41/MS_PREFILL_PREEMPT_DESIGN.md), plus fresh-first job selection.
+    pub static MS_PREEMPT = Knob::flag("V41_MS_PREEMPT", false).live();
+    /// `V41_MS_PREEMPT_FRESH_MS` (default 20000; LIVE): a prefill job is FRESH until it has had this much prefill
+    /// service (wall time of its own units, finish/replay included).
+    pub static MS_PREEMPT_FRESH_MS = Knob::int("V41_MS_PREEMPT_FRESH_MS", 20_000, 0, MAX).live();
+    /// `V41_MS_PREEMPT_GAP_MS` (default 2000; LIVE): decode time between the end of one interrupt and the next
+    /// preemption (the anti-starvation floor for live streams).
+    pub static MS_PREEMPT_GAP_MS = Knob::int("V41_MS_PREEMPT_GAP_MS", 2_000, 0, MAX).live();
+    /// `V41_MS_PREEMPT_MAX_MS` (default 10000; LIVE): an interrupt ends after this long (at the next point where no
+    /// window / group holds the prefill); remaining fresh work preempts again after the gap.
+    pub static MS_PREEMPT_MAX_MS = Knob::int("V41_MS_PREEMPT_MAX_MS", 10_000, 0, MAX).live();
     /// `V41_MS_AGING_S` (default 60): queue aging.
     pub static MS_AGING_S = Knob::int("V41_MS_AGING_S", 60, 0, MAX);
     /// `V41_MS_STARVE_S` (default 600): queue starvation bound.
@@ -100,6 +116,11 @@ v4flash_kernels::knobs! {
     pub static MS_LANES_LEARNED = Knob::flag("V41_MS_LANES_LEARNED", false).legacy("V41_MS_LANES_LEARNED_FILE");
     /// `V41_MS_ENGRAM_THREADS` (default 32, 1..=512): `multistream::engram_threads`.
     pub static MS_ENGRAM_THREADS = Knob::int("V41_MS_ENGRAM_THREADS", 32, 1, 512).legacy("V41_MS_ENGRAM_THREADS_FILE");
+    /// `V41_ENGRAM_HEDGE_MS` (default 0 = off; LIVE, read per decode-step gather): a decode step's Engram row misses not
+    /// read from the primary (E100) within this many ms are re-read from the mirror copy (`V41_EXPERT_MIRROR_DIR`, same
+    /// shards, header-checked) and the first answer is used -- bit-identical rows (`EngramTable::gather_hedged`).
+    /// Suggested 15 (normal p99 4.9 ms). Prefill gathers are never hedged.
+    pub static ENGRAM_HEDGE_MS = Knob::int("V41_ENGRAM_HEDGE_MS", 0, 0, 10_000).live();
 
     // ---- live perfetto traces (multistream `LiveTrace`)
     /// `V41_PERFETTO_STEPS` (live, default 0): set it to N > 0 -- a new value,
@@ -133,10 +154,12 @@ v4flash_kernels::knobs! {
     /// filled in when the stream drafts (`ms_dspark::Backlog`, KNOWN_BUGS #57);
     /// off = the seed is written at once and unwritten rows are dropped.
     pub static MS_DSPARK_FILL = Knob::flag("V41_MS_DSPARK_FILL", true);
-    /// `V41_LONG_PREFILL_TOKENS` (default 16384): a prefill job longer than this
-    /// flags its box-2 requests `REQ_FLAG_LONG_JOB` (box 2's phase keeps the
-    /// job's experts: `knobs::prefill_budget_long` there); 0 = never.
-    pub static LONG_PREFILL_TOKENS = Knob::int("V41_LONG_PREFILL_TOKENS", 16384, 0, u32::MAX as u64);
+    /// `V41_LONG_PREFILL_TOKENS` (default 16384; LIVE since 10-14, read once per prefill job when it starts,
+    /// `multistream::long_job`): a prefill job of MORE tokens than this is LONG -- it flags its box-2 requests
+    /// `REQ_FLAG_LONG_JOB` (box 2's phase keeps the job's experts: `knobs::prefill_budget_long` there) and builds the
+    /// frozen encoder expert split (`build_prefill_split`, with `V41_PREFILL_SPLIT`), which also turns
+    /// `V41_PREFILL_COLD_B1=short` off for the job; 0 = never.
+    pub static LONG_PREFILL_TOKENS = Knob::int("V41_LONG_PREFILL_TOKENS", 16384, 0, u32::MAX as u64).live();
     /// `V41_MS_DSPARK_MIN_GAIN` (default 1.0): the stage-1 back-off bar.
     pub static MS_DSPARK_MIN_GAIN = Knob::real("V41_MS_DSPARK_MIN_GAIN", 1.0, 0.0, 1e9);
     /// `V41_MS_DSPARK_EXPLORE` (default 1/32): `ms_dspark::explore_p`.
@@ -166,6 +189,20 @@ v4flash_kernels::knobs! {
     /// (docs/v41/MS_DSPARK_STREAMS_DESIGN.md 2.1; production A/B 2026-10-06: slower
     /// stream 1.033x, aggregate +22.6%); 1 = a lone stream only.
     pub static MS_DSPARK_STREAMS = Knob::int("V41_MS_DSPARK_STREAMS", 2, 1, 2).live();
+
+    // ---- prompt snapshots (multistream)
+    /// `V41_SNAPSHOT_SAVE_ASYNC` (default off; LIVE, read at each prefill's end): the post-replay snapshot of a prompt
+    /// leaves the TTFT path. The device reads stay where `snapshot::save` ran (`snapshot::capture`, host memory, before
+    /// the request is admitted and its scratch state reused); the key hash, the files and the meta go to a background
+    /// writer (a private `.tmp-` dir), and the engine thread commits + indexes the snapshot at its next tick (waits for
+    /// it before a snapshot lookup, when idle and at shutdown). Mid-prefill checkpoints stay synchronous.
+    pub static SNAPSHOT_SAVE_ASYNC = Knob::flag("V41_SNAPSHOT_SAVE_ASYNC", false).live();
+    /// `V41_SNAPSHOT_ASYNC_MAX_MB` (default 256; LIVE): host memory the async saves may hold (captured, not yet
+    /// written); a save that would exceed it runs synchronously as before (box 1's RAM / page cache stay unsqueezed).
+    pub static SNAPSHOT_ASYNC_MAX_MB = Knob::int("V41_SNAPSHOT_ASYNC_MAX_MB", 256, 0, 1 << 20).live();
+    /// `V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB` (default 128; LIVE): a snapshot whose captured image is larger (a long prompt)
+    /// is saved synchronously, as before.
+    pub static SNAPSHOT_ASYNC_MAX_IMAGE_MB = Knob::int("V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB", 128, 0, 1 << 20).live();
 
     // ---- embed phase (docs/v41/EMBED_PHASE_DESIGN.md; static unless marked)
     /// `V41_EMBED_PHASE_TOKENS` (default 16384): max tokens in one embed
@@ -232,20 +269,28 @@ mod tests {
         // read once per decode step into `het::lookahead::Cfg`), the cache
         // prior's protect count (an uncaptured kernel scalar), and the hot
         // split's placement knobs (read at each hot-set refresh; the holder
-        // switch per route).
+        // switch, the replicated leg and its cost model per route), and the dGPU
+        // fusion switches G1 / G2 / G3 / G4 / G6 (read per decode lane-layer; default off) and G3's kernel
+        // choice (read per G3 launch; default the round-1 kernel), and (10-14) the range-pass late reads (read per
+        // prefill range pass), the async snapshot save and its memory cap (read per prefill finish), and the long-job
+        // threshold (read once per prefill job), and (10-17) the deferred shared expert (sampled once per
+        // ready-first decode step).
         let mut live: Vec<&str> = all.iter().filter(|k| k.live).map(|k| k.name).collect();
         live.sort();
         assert_eq!(live, [
+            "V41_ATTN_G3", "V41_ATTN_G3_KERNEL",
             "V41_B1_HOT_B2HEAD", "V41_B1_HOT_HOLDER", "V41_B1_HOT_IL_HYST", "V41_B1_HOT_IL_PER_LAYER", "V41_B1_HOT_KEEP_PREFILL",
+            "V41_B1_HOT_LEG_IG0", "V41_B1_HOT_LEG_IG_B", "V41_B1_HOT_LEG_IG_D", "V41_B1_HOT_LEG_IG_N", "V41_B1_HOT_LEG_LINK_ADD_US",
+            "V41_B1_HOT_LEG_OPEN_MS", "V41_B1_HOT_LEG_S0_US", "V41_B1_HOT_LEG_SB_US", "V41_B1_HOT_LEG_SD_US",
             "V41_B1_HOT_MAX_CHANGE", "V41_B1_HOT_MOVES", "V41_B1_HOT_POLICY", "V41_B1_HOT_PREWARM_STEP", "V41_B1_HOT_REP",
-            "V41_B1_HOT_REP_HYST", "V41_B1_HOT_TARGET", "V41_B1_HOT_TOL",
+            "V41_B1_HOT_REP_HYST", "V41_B1_HOT_REP_LEG", "V41_B1_HOT_TARGET", "V41_B1_HOT_TOL", "V41_B1_MIRROR_FRAC", "V41_B1_PROTECT_OWNED", "V41_B1_REWARM_AFTER_PREFILL",
             "V41_B2_MISS_PREFETCH", "V41_B2_MISS_PREFETCH_CAP", "V41_B2_MISS_PREFETCH_MARGIN", "V41_B2_MISS_PREFETCH_MAX_PER_LL_X10",
             "V41_B2_MISS_PREFETCH_MAX_WORDS_STEP", "V41_B2_MISS_PREFETCH_RANK", "V41_B2_NURSERY_PRIOR", "V41_B2_PIN_PREFILL_BAND",
-            "V41_B2_SOFT_HINT", "V41_B2_SOFT_MAP", "V41_B2_SOFT_PRIOR", "V41_B2_SPEC_BUDGET", "V41_DGPU_COMBINE3", "V41_DGPU_ENGRAM_ASYNC", "V41_DGPU_ROUTER_X2", "V41_DGPU_ZC_MULTI_SPEC", "V41_DGPU_ZC_PUSH",
-            "V41_EMBED_FAULT_LAYER", "V41_EMBED_MAX_SHARE", "V41_EMBED_VERIFY", "V41_EVTRACE_DEV", "V41_LM_ENGRAM_ASYNC", "V41_LM_LAYER_OUTER", "V41_LM_PREFETCH", "V41_LM_PREFETCH_AHEAD", "V41_LM_PREFETCH_PER_REQ", "V41_LM_PREFILL", "V41_LM_QUANTUM_LAYERS", "V41_LM_SEED_ASYNC",
-            "V41_MOE_WMMA_F16", "V41_MS_CTX_CHECK", "V41_MS_DSPARK_STREAMS", "V41_MS_ENGRAM_THREADS", "V41_MS_GRAPHS", "V41_MS_GRAPH_KEYS", "V41_MS_HEAD_CANDS", "V41_MS_LANES_LEARNED",
-            "V41_MS_PIPELINE_MIN_ROWS", "V41_MS_PROFILE", "V41_MS_PROFILE_SAMPLE", "V41_MS_SPEC_LANES", "V41_MS_TAINT_PROBE", "V41_MTP_DEVICE_MARKOV", "V41_MTP_MHC_FAST", "V41_MTP_ROUTER_BATCHED", "V41_PERFETTO_KERNELS", "V41_PERFETTO_STEPS", "V41_PREFILL_B1_FILLER", "V41_PREFILL_SPLIT", "V41_PREFILL_SPLIT_PRIOR",
-            "V41_REMOTE_PARTIAL_ASYNC", "V41_SUB_DEFER_ACCEPTED", "V41_SUB_LAMBDA", "V41_SUB_PROTECT",
+            "V41_B2_SOFT_HINT", "V41_B2_SOFT_MAP", "V41_B2_SOFT_PRIOR", "V41_B2_SPEC_BUDGET", "V41_DGPU_COMBINE3", "V41_DGPU_ENGRAM_ASYNC", "V41_DGPU_G1_FUSED", "V41_DGPU_G4_SHARED", "V41_DGPU_G6_BOUNDARY", "V41_DGPU_QKV_FRONT", "V41_DGPU_ROUTER_X2", "V41_DGPU_SX_DEFER", "V41_DGPU_ZC_MULTI_SPEC", "V41_DGPU_ZC_PUSH",
+            "V41_EMBED_FAULT_LAYER", "V41_EMBED_MAX_SHARE", "V41_EMBED_VERIFY", "V41_ENGRAM_HEDGE_MS", "V41_EVTRACE_DEV", "V41_EXPERT_HEDGE_MS", "V41_LM_ENGRAM_ASYNC", "V41_LM_LAYER_OUTER", "V41_LM_PREFETCH", "V41_LM_PREFETCH_AHEAD", "V41_LM_PREFETCH_LAST_ONLY", "V41_LM_PREFETCH_PER_REQ", "V41_LM_PREFILL", "V41_LM_QUANTUM_LAYERS", "V41_LM_SEED_ASYNC", "V41_LONG_PREFILL_TOKENS",
+            "V41_MOE_WMMA_F16", "V41_MS_BURST_SCALE", "V41_MS_CTX_CHECK", "V41_MS_DECODE_BURST_MIN_MS", "V41_MS_DECODE_BURST_MS", "V41_MS_DSPARK_STREAMS", "V41_MS_ENGRAM_THREADS", "V41_MS_GRAPHS", "V41_MS_GRAPH_KEYS", "V41_MS_HEAD_CANDS", "V41_MS_LANES_LEARNED",
+            "V41_MS_PIPELINE_MIN_ROWS", "V41_MS_PREEMPT", "V41_MS_PREEMPT_FRESH_MS", "V41_MS_PREEMPT_GAP_MS", "V41_MS_PREEMPT_MAX_MS", "V41_MS_PREFILL_BURST_MIN_MS", "V41_MS_PREFILL_BURST_MS", "V41_MS_PROFILE", "V41_MS_PROFILE_SAMPLE", "V41_MS_SPEC_LANES", "V41_MS_TAINT_PROBE", "V41_MTP_DEVICE_MARKOV", "V41_MTP_MHC_FAST", "V41_MTP_ROUTER_BATCHED", "V41_PERFETTO_KERNELS", "V41_PERFETTO_STEPS", "V41_PREFILL_B1_FILLER", "V41_PREFILL_COLD_ASYNC", "V41_PREFILL_COLD_ASYNC_RANGE", "V41_PREFILL_COLD_B1", "V41_PREFILL_COLD_B1_FRAC", "V41_PREFILL_COLD_B1_MAX", "V41_PREFILL_COLD_FORCE_LATE", "V41_PREFILL_COLD_LATE_MAX_LAYER", "V41_PREFILL_COLD_LATE_SKIP", "V41_PREFILL_PIN_INFLIGHT", "V41_PREFILL_SPLIT", "V41_PREFILL_SPLIT_PRIOR",
+            "V41_REMOTE_PARTIAL_ASYNC", "V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB", "V41_SNAPSHOT_ASYNC_MAX_MB", "V41_SNAPSHOT_SAVE_ASYNC", "V41_SUB_ADMIT_FRAC", "V41_SUB_ADMIT_SECOND", "V41_SUB_ADMIT_WEIGHT", "V41_SUB_DEFER_ACCEPTED", "V41_SUB_LAMBDA", "V41_SUB_PROTECT",
         ]);
         // The parses these knobs had before.
         let p = |k: &Knob, s: &str| k.kind.parse(s);

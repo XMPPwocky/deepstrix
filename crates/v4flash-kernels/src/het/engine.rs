@@ -104,6 +104,11 @@ pub struct DeviceEngine {
     /// the whole point of the design; running the mixes here lets them overlap
     /// the ~413 us of q/kv/attention/output_proj that follows the collapse.
     pub hc: Stream,
+    /// Upload stream for box 2's decode partial under fusion group G6's early copy
+    /// (`V41_DGPU_G6_BOUNDARY=early`): the pinned H2D runs here the moment the reply is consumed,
+    /// beside whatever `compute` is running; `compute` waits on `remote_upload_done` before the
+    /// boundary launch reads it. Idle otherwise.
+    pub up: Stream,
 
     pub rms_w: RmsNorm,
     pub rms_nw: RmsNormNoWeight,
@@ -117,6 +122,8 @@ pub struct DeviceEngine {
     pub shared_fused: SharedExpertFused,
     pub f16: F16Matvec,
     pub rope: RopeTail,
+    /// Decode attention front in two launches (`V41_DGPU_QKV_FRONT`, fusion group G2).
+    pub qkv_front: crate::qkv_front::QkvFront,
     pub attn_swa: AttentionSwa,
     pub attn_mixed: AttentionMixed,
     pub swiglu: Swiglu,
@@ -160,6 +167,10 @@ pub struct DeviceEngine {
     pub attn_meta: crate::attn_meta::AttnMetaFill,
     /// Decode-shape attention score twin (`V41_ATTN_DEC_SCORE`).
     pub attn_dec: crate::attention_dec::AttentionDec,
+    /// The decode attention block as one launch (`V41_ATTN_G3`).
+    pub attn_g3: crate::attn_dec_g3::AttnDecG3,
+    /// The G3-optimal kernels (`V41_ATTN_G3_KERNEL`).
+    pub attn_g3o: crate::attn_dec_g3o::AttnDecG3o,
     pub rms_nw_mw: crate::RmsNormNoWeightMultiWG,
     /// On-device sampler. Used only on dGPU (logits live there) but
     /// instantiated on both arches so the engine struct stays symmetric.
@@ -207,6 +218,14 @@ pub struct DeviceEngine {
     /// only (router lives there) but instantiated on both arches so the
     /// engine struct stays symmetric.
     pub expert_sel_count: crate::ExpertSelCount,
+    /// dGPU fusion group G1 (`V41_DGPU_G1_FUSED`): the decode router block as one launch.
+    pub g1: crate::g1_router_block::G1RouterBlock,
+    /// dGPU fusion group G6 (`V41_DGPU_G6_BOUNDARY`): the layer boundary (box 2's partial zero-copy,
+    /// the FFN combine, the next layer's pre-attn mHC) as one launch.
+    pub g6: crate::g6_boundary::G6Boundary,
+    /// dGPU fusion group G4 (`V41_DGPU_G4_SHARED`): the shared expert's input quantize + the late FFN mixes
+    /// in one launch.
+    pub g4: crate::g4_shared::G4Shared,
 
     /// Per-device event pool for kernel-scope timing. Use
     /// `events.stage(name, &compute)` to wrap a kernel-group.
@@ -221,6 +240,7 @@ impl DeviceEngine {
         let compute = Stream::new(device.id)?;
         let xfer = Stream::new(device.id)?;
         let hc = Stream::new(device.id)?;
+        let up = Stream::new(device.id)?;
         super::trace::name_stream(&compute, "compute");
         super::trace::name_stream(&xfer, "xfer");
         super::trace::name_stream(&hc, "hc");
@@ -233,6 +253,7 @@ impl DeviceEngine {
             compute,
             xfer,
             hc,
+            up,
             rms_w: RmsNorm::for_arch(arch)?,
             rms_nw: RmsNormNoWeight::for_arch(arch)?,
             q8: Q8_0Matvec::for_arch(arch)?,
@@ -241,6 +262,7 @@ impl DeviceEngine {
             shared_fused: SharedExpertFused::for_arch(arch)?,
             f16: F16Matvec::for_arch(arch)?,
             rope: RopeTail::for_arch(arch)?,
+            qkv_front: crate::qkv_front::QkvFront::for_arch(arch)?,
             attn_swa: AttentionSwa::for_arch(arch)?,
             attn_mixed: AttentionMixed::for_arch(arch)?,
             swiglu: Swiglu::for_arch(arch)?,
@@ -272,6 +294,8 @@ impl DeviceEngine {
             rb_pack: crate::ReadbackPack::for_arch(arch)?,
             attn_meta: crate::attn_meta::AttnMetaFill::for_arch(arch)?,
             attn_dec: crate::attention_dec::AttentionDec::for_arch(arch)?,
+            attn_g3: crate::attn_dec_g3::AttnDecG3::for_arch(arch)?,
+            attn_g3o: crate::attn_dec_g3o::AttnDecG3o::for_arch(arch)?,
             rms_nw_mw: crate::RmsNormNoWeightMultiWG::for_arch(arch)?,
             sampler: crate::Sampler::for_arch(arch)?,
             hc_post: HcPost::for_arch(arch)?,
@@ -301,6 +325,9 @@ impl DeviceEngine {
             vec_scale: crate::VecScaleInplace::for_arch(arch)?,
             moe_group_builder: crate::moe_group_builder::MoeGroupBuilder::for_arch(arch)?,
             expert_sel_count: crate::ExpertSelCount::for_arch(arch)?,
+            g1: crate::g1_router_block::G1RouterBlock::for_arch(arch, device.id)?,
+            g6: crate::g6_boundary::G6Boundary::for_arch(arch, device.id)?,
+            g4: crate::g4_shared::G4Shared::for_arch(arch, device.id)?,
             events,
         })
     }
@@ -1850,6 +1877,25 @@ impl HeterogeneousEngine {
             ctr.fetch_add(tokens as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// M62 under the G1 fused router block (`V41_DGPU_G1_FUSED`): the bank the kernel counts this
+    /// layer's picks into (`None` when stats are off) -- the caller launches while holding the
+    /// guard -- and [`Self::note_sel_tokens`] for the token counter `record_sel_stats` bumps.
+    pub fn sel_stats_bank(&self, is_prefill: bool) -> Option<std::sync::MutexGuard<'_, DeviceBuffer<u32>>> {
+        if !Self::sel_stats_enabled() {
+            return None;
+        }
+        let bank = if is_prefill { &self.sel_stats_prefill } else { &self.sel_stats_decode };
+        Some(bank.lock().expect("sel_stats lock"))
+    }
+
+    /// The token half of [`Self::record_sel_stats`] (the picks were counted on the device).
+    pub fn note_sel_tokens(&self, is_prefill: bool, layer: u32, tokens: u32) {
+        if Self::sel_stats_enabled() && tokens != 0 && layer == 0 {
+            let ctr = if is_prefill { &self.sel_tokens_prefill } else { &self.sel_tokens_decode };
+            ctr.fetch_add(tokens as u64, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// M62: read back and zero both banks. Returns

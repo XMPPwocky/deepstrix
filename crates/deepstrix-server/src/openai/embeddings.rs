@@ -194,6 +194,7 @@ pub async fn embeddings(
     State(engine): State<EngineHandle>,
     payload: Result<Json<EmbeddingsRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ApiError> {
+    crate::power::busy();
     let Some(info) = engine.embed.clone() else {
         return Err(ApiError::Rejection {
             status: StatusCode::NOT_FOUND,

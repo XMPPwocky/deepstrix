@@ -35,7 +35,8 @@ use crate::routing::hash_router_select;
 use super::image_spans::{self, ImageSpan};
 
 use super::batch_scratch::{
-    BatchDgpuScratch, BatchDgpuShared, BatchIgpuScratch, BatchIgpuShared, B_MAX,
+    indexer_block_rows, indexer_scores_stride, indexer_topk_scratch_per_row, BatchDgpuScratch, BatchDgpuShared, BatchIgpuScratch, BatchIgpuShared,
+    G6Pending, G6PendingRemote, SxKind, SxPending, B_MAX,
 };
 use super::engine::HeterogeneousEngine;
 use super::prefill_stats::PrefillStats;
@@ -350,6 +351,19 @@ enum RangeSeed<'a> {
     Device { residual: &'a DeviceBuffer<f32>, carry: &'a DeviceBuffer<f32>, row0: usize },
 }
 
+/// The two lanes of a range pass (`pipelined_range_impl`), for the late driver (`pipelined_range_late`).
+#[derive(Clone, Copy)]
+struct RangeLanes<'a> {
+    tokens_a: &'a [i32],
+    tokens_b: &'a [i32],
+    pos0_a: u32,
+    pos0_b: u32,
+    vis_a: Option<&'a [(u32, u32)]>,
+    vis_b: Option<&'a [(u32, u32)]>,
+    b_a: usize,
+    b_b: usize,
+}
+
 /// `V41_CED` (default on under the `v41` feature): encoder-only prefill +
 /// Decoder SWA Bounded Replay in `forward_prefill_pipelined` (last-token
 /// path). `V41_CED=0` restores the exact all-40-layer prefill.
@@ -530,6 +544,43 @@ pub static ZC_PULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// Lane-layers whose router + look-ahead matvecs ran as ONE fused launch (`V41_DGPU_ROUTER_X2`), since
 /// start: the gate's proof that the path ran.
 pub static ROUTER_X2_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Lane-layers whose attention front ran as the two `QkvFront` launches (`V41_DGPU_QKV_FRONT`),
+/// since start: the proof that the path ran.
+pub static QKV_FRONT_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a lane-layer's attention front takes `QkvFront` (`V41_DGPU_QKV_FRONT`). Pure, so the
+/// routing is host-tested: the fused kernels reproduce exactly the chain that runs when every one
+/// of these holds -- V4.1 shapes, Q8_0 q_a + kv, the dp4a arms of q_a (`small_b_dense_dp4a`), kv
+/// (`prefill_f32_matvec`) and q_b (`prefill_f32_matvec_qb_wo`, no `QB_WMMA` override), the
+/// `V41_DEC_FUSE` tails, no f16 round trip, and rows 1..=`qkv_front::MAX_B` (the kernels'
+/// instantiations). The caller also requires a DIRECT stage (no graph capture / replay).
+#[allow(clippy::too_many_arguments)]
+pub fn qkv_front_selected(
+    knob: bool,
+    v41: bool,
+    b: u32,
+    q8_weights: bool,
+    qa_dp4a: bool,
+    kv_dp4a: bool,
+    qb_dp4a: bool,
+    dec_fuse: bool,
+    kv_f16rt: bool,
+) -> bool {
+    knob && v41
+        && (1..=crate::qkv_front::MAX_B).contains(&b)
+        && q8_weights
+        && qa_dp4a
+        && kv_dp4a
+        && qb_dp4a
+        && dec_fuse
+        && !kv_f16rt
+        && N_EMBD == crate::qkv_front::K_IN
+        && N_LORA_Q == crate::qkv_front::N_QA
+        && N_HEAD_DIM == crate::qkv_front::HEAD_DIM
+        && N_ROT == crate::qkv_front::N_ROT
+        && N_HEAD * N_HEAD_DIM == crate::qkv_front::N_QB
+}
+
 /// This decode step has >= 2 speculating streams (set by the scheduler before the forward):
 /// zero-copy stays off then unless `V41_DGPU_ZC_MULTI_SPEC`.
 pub static STEP_MULTI_SPEC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1176,6 +1227,10 @@ impl PrefillJob {
     }
     /// Layer-major windows completed so far (0 = the job ran chunked).
     pub fn lm_windows_run(&self) -> usize { self.lm_windows }
+    /// The CED replay rows held for `prefill_job_finish`, in order: (token, residual `[HC_DIM]`, mHC carry) (gates).
+    pub fn replay_rows(&self) -> Vec<(i32, Vec<f32>, Vec<f32>)> {
+        self.replay.iter().map(|r| (r.tok, r.hc.clone(), r.carry.clone())).collect()
+    }
     pub fn chunks_done(&self) -> bool { self.chunk_start >= self.tokens.len() }
     pub fn pos0(&self) -> u32 { self.pos0 }
     pub fn tokens(&self) -> &[i32] { &self.tokens }
@@ -1260,8 +1315,13 @@ impl HeterogeneousEngine {
             return None;
         }
         let pg = pager?;
+        // `V41_B1_PROTECT_OWNED`: the filler leaves ~2 slots per layer of headroom (sized to the free slots EXACTLY, its
+        // reads evicted owned experts: 10-14 decode-spike analysis). Resident NON-owned experts are not reserved: they
+        // are what the filler reuses, and protected claims never evict owned ones anyway (review r2 #6).
+        let reserve = if crate::knobs::B1_PROTECT_OWNED.on() { ps::PROTECT_HEADROOM_PER_LAYER * crate::config::N_LAYER as usize } else { 0 };
         let cfg = ps::SplitCfg {
             lru_slots: pg.lru_slots(),
+            reserve,
             filler_max: ps::filler_max(),
             // Cold (hot set not warm yet): size the head for the policy that will warm it. INTERLEAVE (live in production)
             // owns `B1_HOT_IL_PER_LAYER` ids/layer, more than the `top` head.
@@ -1272,7 +1332,7 @@ impl HeterogeneousEngine {
         let st = &split.stats;
         let usable2 = ps::b2_usable_estimate();
         tracing::info!(
-            tokens = job.total(), warm = st.warm, prior = st.prior, prior_tokens = prior.as_ref().map_or(0, |p| p.tokens), lru_slots = cfg.lru_slots, owned_now = st.owned_now, filler = st.filler,
+            tokens = job.total(), warm = st.warm, prior = st.prior, prior_tokens = prior.as_ref().map_or(0, |p| p.tokens), lru_slots = cfg.lru_slots, owned_now = st.owned_now, reserve = cfg.reserve, filler = st.filler,
             head_min = st.head_min, head_max = st.head_max, share1 = st.share1, share2 = st.share2,
             share2_per_layer = st.share2 / crate::config::CED_DECODER_START, usable2,
             expected_rereads_per_window = st.expected_rereads(usable2),
@@ -1747,7 +1807,9 @@ impl HeterogeneousEngine {
         // non-resident experts of layers `l+1..=l+ahead` below the split, paced per request; what went out on a request is
         // remembered for the window (`pf_sent`), and the pass drops its unsent words before returning (decode runs between
         // passes and must not carry them).
-        let pf_ahead = if lm_prefetch_enabled() && self.remote.is_some() { crate::knobs::LM_PREFETCH_AHEAD.usize() } else { 0 };
+        // Last-unit only (`V41_LM_PREFETCH_LAST_ONLY`, default on): see the knob.
+        let pf_window_ok = !crate::knobs::LM_PREFETCH_LAST_ONLY.on() || job.lm.as_ref().is_some_and(|w| w.last);
+        let pf_ahead = if lm_prefetch_enabled() && self.remote.is_some() && pf_window_ok { crate::knobs::LM_PREFETCH_AHEAD.usize() } else { 0 };
         let mut pf_sent: std::collections::HashSet<u32> = std::mem::take(&mut job.lm.as_mut().expect("open window").pf_sent);
         let mut pf_queued: Vec<u32> = Vec::new();
         let pf_prev_cap = (pf_ahead > 0).then(|| super::remote_experts::set_prefetch_take_cap(lm_prefetch_per_req()));
@@ -1779,6 +1841,32 @@ impl HeterogeneousEngine {
         let mut lanes: [(&mut BatchDgpuScratch, &mut BatchIgpuScratch); 2] = [(bd_a, bi_a), (bd_b, bi_b)];
         let mode_of = |l: usize| if l == split { CedMode::KvSourceOnly } else { CedMode::Exact };
         let de = &self.dgpu;
+        // `V41_PREFILL_PIN_INFLIGHT`: this pass pins its lanes' in-flight box-1 slots and skips the cross-lane drain.
+        // iGPU work queued before the pass (a decode step) was never pinned: wait for it once.
+        let pin = crate::knobs::PREFILL_PIN_INFLIGHT.on() && pager.is_some();
+        if pin {
+            self.igpu.compute.synchronize()?;
+        }
+        let _pin_pass = PinPass::enter(pin);
+        // Not with the dGPU hot het-split active on any layer of the pass (its own remap; the late pass dispatches through
+        // the pager pool only). `prefill_hot_active`, not `hot_prefill_enabled()`: the latter defaults ON even with no hot
+        // experts loaded (paged experts), which kept the late path off (gate run 1, 10-12).
+        let hot_any = (a..b_end.min(split)).any(|l| prefill_hot_active(&weights.dgpu_layers[l], &weights.igpu_layers[l], &*lanes[0].0, sd));
+        let late_on = pin && crate::knobs::PREFILL_COLD_ASYNC.on() && !hot_any && pager.as_deref().is_some_and(|p| p.late_on());
+        // Cleared on drop however the pass ends (a panic included); the explicit clear below stays.
+        let _late_guard = LatePassGuard::enter(late_on);
+        let late_stats0 = if late_on { pager.as_deref().map(LatePassStats::begin) } else { None };
+        let mut late_pend: [Option<(usize, PreMoeCarry)>; 2] = [None, None];
+        if late_on {
+            // The late pass's output buffers, before any unit runs (a mid-pass hipMalloc can synchronize; review r3 #9).
+            self.set_current_cached(self.igpu.device)?;
+            for (_, bi) in lanes.iter_mut() {
+                if bi.late_moe.as_ref().is_none_or(|x| x.len() < bi.ffn_moe.len()) {
+                    bi.late_moe = Some(v4flash_hip::DeviceBuffer::new(self.igpu.device.id, bi.ffn_moe.len())?);
+                }
+            }
+            self.set_current_cached(self.dgpu.device)?;
+        }
 
         let mut exec = |op: sch::Op| -> eyre::Result<()> {
             match op {
@@ -1786,7 +1874,9 @@ impl HeterogeneousEngine {
                     let (l, u) = sch::task(t, a, u_count);
                     let un = units[u];
                     let lane = t % 2;
-                    let (bd, bi) = &mut lanes[lane];
+                    let other = 1 - lane;
+                    let [lane0, lane1] = &mut lanes;
+                    let ((bd, bi), (bdo, bio)) = if lane == 0 { (lane0, lane1) } else { (lane1, lane0) };
                     check_scratch_rows("layer-outer lane unit", un.rows, bd, bi, sd, si)?;
                     // Compressor lending (reuse layers borrow their KV source's store): once per layer, around its pres.
                     let lend_src = crate::config::kv_source_of(l);
@@ -1865,13 +1955,33 @@ impl HeterogeneousEngine {
                         }
                     }
                     let tokens_u = &job_tokens[un.tok0..un.tok0 + un.rows];
-                    self.forward_layer_pre_moe_v2(
-                        bd, bi, sd, si,
-                        &mut state.layers[l], &weights.dgpu_layers[l], &weights.igpu_layers[l],
-                        pos0_u, tokens_u, vis.as_deref(), None,
-                        &self.sync_events_lane(lane).layers[l],
-                        pager.as_deref_mut(), mode_of(l), RowLayout::Contiguous,
-                    )?;
+                    {
+                        // The four phases of `forward_layer_pre_moe_v2`, keeping the carry: a unit with LATE ids parks it
+                        // for its join at the start of the next unit (design rev 3, 1).
+                        let sev = &self.sync_events_lane(lane).layers[l];
+                        let rows = RowLayout::Contiguous;
+                        let mut c = self.pre_moe_chain(bd, bi, sd, si, &mut state.layers[l], &weights.dgpu_layers[l], &weights.igpu_layers[l],
+                            pos0_u, tokens_u, vis.as_deref(), None, sev, pager.as_deref_mut(), mode_of(l), &rows)?;
+                        c.lane = lane;
+                        self.pre_moe_route(&mut c, bd, sd, sev, pager.as_deref_mut(), &rows)?;
+                        // The join's claim cutoff, BEFORE ensure(t): it must not evict a slot this unit's ensure touches
+                        // (review r3 #1 / rev 3 2.2 step 0).
+                        let tk = pager.as_deref().map_or(0, |p| p.tick());
+                        self.pre_moe_prep(&mut c, bd, bi, sd, si, &weights.dgpu_layers[l], &weights.igpu_layers[l], sev, pager.as_deref_mut())?;
+                        // LATE join of unit t-1 (the other lane) AFTER this unit's chain + route + prep were issued and
+                        // BEFORE its MoE: the late pass runs on `ie.compute` right behind MoE(t-1), its reads had route(t-1)
+                        // .. here, and the dGPU / box 2 already hold unit t's work (review r3 #1).
+                        if late_pend[other].as_ref().is_some_and(|(tp, _)| tp + 1 == t) {
+                            let (tp, cp) = late_pend[other].take().expect("checked");
+                            let (lp, _) = sch::task(tp, a, u_count);
+                            let pg = pager.as_deref_mut().ok_or_else(|| eyre!("late join without a pager"))?;
+                            self.late_join_unit(cp, bdo, bio, sd, si, &weights.dgpu_layers[lp], &weights.igpu_layers[lp], &self.sync_events_lane(other).layers[lp], pg, tk)?;
+                        }
+                        self.pre_moe_launch(&mut c, bd, bi, sd, si, &weights.dgpu_layers[l], &weights.igpu_layers[l], sev, pager.as_deref_mut())?;
+                        if !c.late.is_empty() {
+                            late_pend[lane] = Some((t, c));
+                        }
+                    }
                     // -- an index source publishes its selection: remember the flag and the selection for the reuse layers --
                     if is_src && l < split {
                         saved[u] = bd.indexer_saved_store;
@@ -1891,6 +2001,14 @@ impl HeterogeneousEngine {
                     let (l, u) = sch::task(t, a, u_count);
                     let un = units[u];
                     let lane = t % 2;
+                    // A unit whose next unit never came (the pass's last task): its LATE join runs here.
+                    if late_pend[lane].as_ref().is_some_and(|(tp, _)| *tp == t) {
+                        let (_, cp) = late_pend[lane].take().expect("checked");
+                        let pg = pager.as_deref_mut().ok_or_else(|| eyre!("late join without a pager"))?;
+                        let tk = pg.tick();
+                        let (bdo, bio) = &mut lanes[lane];
+                        self.late_join_unit(cp, bdo, bio, sd, si, &weights.dgpu_layers[l], &weights.igpu_layers[l], &self.sync_events_lane(lane).layers[l], pg, tk)?;
+                    }
                     let hot = prefill_hot_active(&weights.dgpu_layers[l], &weights.igpu_layers[l], &*lanes[0].0, sd);
                     let (bd, _bi) = &mut lanes[lane];
                     self.forward_layer_post_moe_v2(bd, un.rows as u32, &self.sync_events_lane(lane).layers[l], hot)?;
@@ -1910,6 +2028,28 @@ impl HeterogeneousEngine {
             }
         }
         drop(exec);
+        if late_pass() {
+            LATE_PASS.store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Some(pg) = pager.as_deref_mut() {
+                let r = pg.late_cancel_all();
+                if result.is_ok() {
+                    result = r;
+                }
+            }
+        }
+        if let (Some(s0), Some(pg)) = (late_stats0, pager.as_deref()) {
+            s0.log(pg, "window", "encoder", a..b_end, win_rows, result.is_ok());
+        }
+        if pin_pass() {
+            // Every pinned dispatch done before the pins go away (a decode step's ensure must not see stale pins).
+            if let Some(pg) = pager.as_deref_mut() {
+                let r = pg.unpin_all_wait();
+                if result.is_ok() {
+                    result = r;
+                }
+            }
+        }
+        drop(_pin_pass);
         if let Some(prev) = pf_prev_cap {
             pf_settle(&mut pf_queued, &mut pf_sent);
             super::remote_experts::set_prefetch_take_cap(prev);
@@ -2050,10 +2190,10 @@ impl HeterogeneousEngine {
             }),
         };
         if job.ced {
-            let cut = self.forward_prompt_batch_v2_pipelined_range(
-                bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, chunk_input, chunk_tokens, chunk_pos0,
+            let cut = self.pipelined_range_impl(
+                bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, RangeSeed::Host { hcs: chunk_input, carry: None }, chunk_tokens, chunk_pos0,
                 None, Some(&job.image_spans), pager.as_deref_mut(), chunk_engram.as_deref(),
-                0..split + 1, CedMode::KvSourceOnly, None,
+                0..split + 1, CedMode::KvSourceOnly, true,
             )?;
             if cut != b_a {
                 return Err(eyre!("PrefillJob: CED lane cut {cut} != planned {b_a}"));
@@ -2160,9 +2300,9 @@ impl HeterogeneousEngine {
         // The replay is always its job's LAST unit (design 2.1).
         self.remote_set_last_unit(true);
         let _last_guard = LastUnitGuard(self);
-        let b_a = self.forward_prompt_batch_v2_pipelined_range(
-            bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, &seg_hcs, &seg_tokens, seg_pos0,
-            None, None, pager.as_deref_mut(), None, split..N_LAYER as usize, CedMode::Replay, Some(&seg_carry),
+        let b_a = self.pipelined_range_impl(
+            bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, RangeSeed::Host { hcs: &seg_hcs, carry: Some(&seg_carry) }, &seg_tokens, seg_pos0,
+            None, None, pager.as_deref_mut(), None, split..N_LAYER as usize, CedMode::Replay, true,
         )?;
         let (src_bd, last_idx) = if b_seg > b_a { (&*bd_b, b_seg - b_a - 1) } else { (&*bd_a, b_a - 1) };
         let logits = self.head_from_row(head_scratch, src_bd, last_idx, weights)?;
@@ -2331,6 +2471,100 @@ fn attn_dec_fused() -> bool {
     static D: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("V41_ATTN_DEC_FUSED").as_deref() != Ok("0"));
     *D
+}
+
+/// `V41_ATTN_G3` (default OFF; `1` = on): the decode attention BLOCK as ONE launch,
+/// `AttnDecG3::launch` (kernels/attn_dec_g3.hip), in place of `attn_meta_fill` +
+/// `indexer_gather` + `attention_dec_fused_vt_qreg_sp_d4` + `rope_inv_quant_q8`: the per-row
+/// metadata in the kernel arguments, the selected compressed rows read in place through the
+/// top-K selection, W.V from `global_load_tr_b128` (no LDS V ring), and the inverse rope + Q8_0
+/// quantize of `heads` as the epilogue. BIT-IDENTICAL quantized heads (the wo_a input) to the
+/// chain (tests/attn_dec_g3_bitexact.rs), written to the R1 `g3_heads_xq` / `g3_heads_xscale`
+/// views (the R2 `heads_xq` lives inside `q_normed`, which other work-groups of the same launch
+/// are still reading). Taken only where the chain would run exactly those kernels and nothing
+/// reads `heads` afterwards: the `dec_fused` attention, the `V41_DEC_FUSE` dp4a output projection
+/// with `V41_DEC_SKIP_DEAD`, no sub-tensor dump, rows of <= 512 compressed + 640 total keys, an
+/// f16 main store when the selection is used, graphs off, no `V41_VERIFY_DECODE_ATTN`.
+/// Index-source layers still fill `n_index_comp_per_b` (one 1-destination `attn_meta_fill`).
+///
+/// LIVE since 2026-10-13 (`knobs::ATTN_G3`): read once per decode lane-layer (`g3` below), so a flip
+/// takes effect at the next lane-layer and never splits one.
+pub fn attn_g3() -> bool {
+    crate::knobs::ATTN_G3.on()
+}
+
+/// The `V41_ATTN_G3` launch at an attention site: `xq` / `xscale` (the R1 `g3_heads_*` views) get
+/// what `rope_inv_quant_q8` would write into `heads_xq` / `heads_xscale`; `heads` is not written (the
+/// call sites take G3 only when nothing reads it). `V41_ATTN_G3_KERNEL` (live, read per launch) picks
+/// the kernel: round 1's `attn_dec_g3` (stage `k.attn.g3`, the default) or a G3-optimal "W" kernel
+/// (`attn_dec_g3o`, stage `k.attn.g3w`; `auto` = `attn_dec_g3o::auto_mode` per b / row length). Every
+/// choice writes the same bytes (tests/attn_g3o.rs, tests/attn_dec_g3_bitexact.rs).
+#[allow(clippy::too_many_arguments)]
+fn launch_attn_g3(
+    de: &super::engine::DeviceEngine,
+    xq: &mut DeviceBuffer<i8>,
+    xscale: &mut DeviceBuffer<f32>,
+    zero_row: &DeviceBuffer<u16>,
+    sinks: &DeviceBuffer<f32>,
+    q: &DeviceBuffer<f32>,
+    raw_kv: &DeviceBuffer<u16>,
+    comp: crate::attn_dec_g3::G3Comp<'_>,
+    n_raw: &[i32],
+    raw_off: &[i32],
+    n_comp: &[i32],
+    pos_per_b: &DeviceBuffer<i32>,
+    rope: &crate::RopeParams,
+) -> eyre::Result<()> {
+    use crate::attn_dec_g3o::G3oMode;
+    let w = |parts| Some(G3oMode::Whole { parts, warps: 16 });
+    let mode = match crate::knobs::ATTN_G3_KERNEL.pick() {
+        1 => crate::attn_dec_g3o::auto_mode(n_raw, n_comp),
+        2 => w(1),
+        3 => w(2),
+        4 => w(4),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        let _t = de.events.stage("k.attn.g3w", &de.compute)?;
+        return de.attn_g3o.launch(
+            &de.compute,
+            mode,
+            None,
+            xq,
+            xscale,
+            zero_row,
+            sinks,
+            q,
+            raw_kv,
+            comp,
+            crate::attn_dec_g3::G3Rows { n_raw, raw_off, n_comp },
+            pos_per_b,
+            N_HEAD,
+            N_HEAD_DIM,
+            N_ROT,
+            rope,
+            None,
+            None,
+        );
+    }
+    let _t = de.events.stage("k.attn.g3", &de.compute)?;
+    de.attn_g3.launch(
+        &de.compute,
+        None,
+        xq,
+        xscale,
+        zero_row,
+        sinks,
+        q,
+        raw_kv,
+        comp,
+        crate::attn_dec_g3::G3Rows { n_raw, raw_off, n_comp },
+        pos_per_b,
+        N_HEAD,
+        N_HEAD_DIM,
+        N_ROT,
+        rope,
+    )
 }
 
 /// `V41_ATTN_DEC_SCORE_BLK128` (default ON; `0` = the 16-warp WG): when the
@@ -3021,7 +3255,7 @@ impl HeterogeneousEngine {
     ) -> eyre::Result<usize> {
         self.pipelined_range_impl(
             bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, RangeSeed::Host { hcs: input_hcs, carry: seed_carry },
-            tokens, pos0, stats, image_spans, pager, engram_rows, layers, ced,
+            tokens, pos0, stats, image_spans, pager, engram_rows, layers, ced, false,
         )
     }
 
@@ -3056,7 +3290,7 @@ impl HeterogeneousEngine {
     ) -> eyre::Result<usize> {
         self.pipelined_range_impl(
             bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, RangeSeed::Device { residual, carry, row0 },
-            tokens, pos0, None, image_spans, pager, engram_rows, layers, ced,
+            tokens, pos0, None, image_spans, pager, engram_rows, layers, ced, false,
         )
     }
 
@@ -3087,6 +3321,9 @@ impl HeterogeneousEngine {
         engram_rows: Option<&[Vec<f32>]>,
         layers: std::ops::Range<usize>,
         ced: CedMode,
+        // A prefill job's chunked encoder chunk or CED replay (`prefill_job_chunk` / `prefill_job_finish`): this pass
+        // may take box-1 cold picks LATE (`V41_PREFILL_COLD_ASYNC_RANGE`). Every other caller passes false.
+        late_ok: bool,
     ) -> eyre::Result<usize> {
         self.remote_set_phase_busy_poll(false);
         super::b2_mirror::expire_incoming();
@@ -3303,6 +3540,15 @@ impl HeterogeneousEngine {
         // they should use the single-lane forward_prompt_batch_v2.
         let mut stats_a = stats;
 
+        // LATE box-1 cold reads outside layer-outer windows (`V41_PREFILL_COLD_ASYNC_RANGE`): the same op order as the
+        // loop below with the four pre-MoE phases split so a unit with late ids parks its carry for its join.
+        if late_ok && self.range_late_on(lo..hi, &mode_of, bd_a, sd, weights, pager.as_deref()) {
+            let pg = pager.as_deref_mut().expect("range_late_on checked the pager");
+            let lanes = RangeLanes { tokens_a, tokens_b, pos0_a, pos0_b, vis_a: vis_a.as_deref(), vis_b: vis_b.as_deref(), b_a, b_b };
+            self.pipelined_range_late(bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, &lanes, stats_a, pg, engram_rows, lo, hi, ced)?;
+            return Ok(b_a);
+        }
+
         // Deep pipeline: queue lane A's L+1 pre-MoE immediately after lane A's
         // L post-MoE (NOT after lane B's L post-MoE). On the dgpu.compute FIFO
         // this means lane A's next layer can start as soon as lane A's MoE is
@@ -3476,6 +3722,260 @@ impl HeterogeneousEngine {
         Ok(b_a)
     }
 
+    /// `V41_PREFILL_COLD_ASYNC_RANGE` for a range pass over `layers` (read once, at its start): the knob, the pin pass it
+    /// needs (`V41_PREFILL_PIN_INFLIGHT`), running late readers, and no dGPU hot het-split on any MoE layer of the pass
+    /// (the late pass dispatches through the pager's pool only) -- the window pass's conditions (`prefill_job_lm_pass`).
+    /// The knob is read FIRST: off, nothing else is evaluated.
+    fn range_late_on(
+        &self,
+        layers: std::ops::Range<usize>,
+        mode_of: &impl Fn(usize) -> CedMode,
+        bd: &BatchDgpuScratch,
+        sd: &BatchDgpuShared,
+        weights: &HetModelWeights,
+        pager: Option<&super::expert_pager::ExpertPager>,
+    ) -> bool {
+        crate::knobs::PREFILL_COLD_ASYNC_RANGE.on()
+            && crate::knobs::PREFILL_PIN_INFLIGHT.on()
+            && pager.is_some_and(|p| p.late_on())
+            && !layers
+                .filter(|&l| mode_of(l) != CedMode::KvSourceOnly)
+                .any(|l| prefill_hot_active(&weights.dgpu_layers[l], &weights.igpu_layers[l], bd, sd))
+    }
+
+    /// The range pass with LATE box-1 cold reads (`V41_PREFILL_COLD_ASYNC_RANGE`; design
+    /// docs/v41/PREFILL_COLD_ASYNC_DESIGN.md rev 3, applied outside layer-outer windows). The pass is the window pass's
+    /// schedule at U = 2 (`lm_schedule::ops`: Pre(t), Post(t-1), Pre(t+1), ...; task t = lane t % 2 of layer lo + t / 2):
+    /// a unit with late ids parks its carry, and its join runs inside the NEXT unit's pre (after that unit's chain, route
+    /// and prep, before its launch) -- or, when no unit follows before its own post (lane B empty, or the last lane-layer),
+    /// at the start of its post, as the window pass's last task. Setup and teardown as `prefill_job_lm_pass`: one iGPU
+    /// sync, the pin pass, the late flag and per-layer budget; at the end drop queued reads / wait running ones, wait all
+    /// pins, clear the flag -- on error too.
+    #[allow(clippy::too_many_arguments)]
+    fn pipelined_range_late(
+        &self,
+        bd_a: &mut BatchDgpuScratch,
+        bi_a: &mut BatchIgpuScratch,
+        bd_b: &mut BatchDgpuScratch,
+        bi_b: &mut BatchIgpuScratch,
+        sd: &mut BatchDgpuShared,
+        si: &mut BatchIgpuShared,
+        state: &mut HetModelState,
+        weights: &HetModelWeights,
+        ln: &RangeLanes<'_>,
+        stats_a: Option<&mut PrefillStats>,
+        pg: &mut super::expert_pager::ExpertPager,
+        engram_rows: Option<&[Vec<f32>]>,
+        lo: usize,
+        hi: usize,
+        ced: CedMode,
+    ) -> eyre::Result<()> {
+        // iGPU work queued before the pass (a decode step) was never pinned: wait for it once.
+        self.igpu.compute.synchronize()?;
+        let pin_guard = PinPass::enter(true);
+        let late_guard = LatePassGuard::enter(true);
+        let stats0 = LatePassStats::begin(pg);
+        let mut pend: [Option<(usize, PreMoeCarry)>; 2] = [None, None];
+        let mut result = self.range_late_body(bd_a, bi_a, bd_b, bi_b, sd, si, state, weights, ln, stats_a, pg, engram_rows, lo, hi, ced, &mut pend);
+        if result.is_ok() && pend.iter().any(Option::is_some) {
+            // Every late unit is joined before its own post; a KvSourceOnly unit has no MoE (fails closed).
+            result = Err(eyre!("late range pass L{lo}..{hi}: a unit's late join never ran"));
+        }
+        drop(late_guard);
+        let r = pg.late_cancel_all();
+        if result.is_ok() {
+            result = r;
+        }
+        // Every pinned dispatch done before the pins go away (a decode step's ensure must not see stale pins).
+        let r = pg.unpin_all_wait();
+        if result.is_ok() {
+            result = r;
+        }
+        drop(pin_guard);
+        let what = if ced == CedMode::Replay { "replay" } else { "encoder" };
+        stats0.log(pg, "range", what, lo..hi, ln.b_a + ln.b_b, result.is_ok());
+        let sync = self.dgpu.compute.synchronize();
+        result?;
+        sync
+    }
+
+    /// The body of [`Self::pipelined_range_late`]: the plain range loop (warm-up, steady state, cool-down) with each
+    /// pre-MoE split into its phases (`range_pre_late`) and each post preceded by its unit's own join if still pending
+    /// (`range_post_late`).
+    #[allow(clippy::too_many_arguments)]
+    fn range_late_body(
+        &self,
+        bd_a: &mut BatchDgpuScratch,
+        bi_a: &mut BatchIgpuScratch,
+        bd_b: &mut BatchDgpuScratch,
+        bi_b: &mut BatchIgpuScratch,
+        sd: &mut BatchDgpuShared,
+        si: &mut BatchIgpuShared,
+        state: &mut HetModelState,
+        weights: &HetModelWeights,
+        ln: &RangeLanes<'_>,
+        mut stats_a: Option<&mut PrefillStats>,
+        pg: &mut super::expert_pager::ExpertPager,
+        engram_rows: Option<&[Vec<f32>]>,
+        lo: usize,
+        hi: usize,
+        ced: CedMode,
+        pend: &mut [Option<(usize, PreMoeCarry)>; 2],
+    ) -> eyre::Result<()> {
+        // The late pass's output buffers before any unit runs (a mid-pass hipMalloc can synchronize; review r3 #9).
+        self.set_current_cached(self.igpu.device)?;
+        for bi in [&mut *bi_a, &mut *bi_b] {
+            if bi.late_moe.as_ref().is_none_or(|x| x.len() < bi.ffn_moe.len()) {
+                bi.late_moe = Some(DeviceBuffer::new(self.igpu.device.id, bi.ffn_moe.len())?);
+            }
+        }
+        self.set_current_cached(self.dgpu.device)?;
+        let split = crate::config::CED_DECODER_START;
+        let mode_of = |l: usize| if l == split { ced } else { CedMode::Exact };
+        let RangeLanes { tokens_a, tokens_b, pos0_a, pos0_b, vis_a, vis_b, b_a, b_b } = *ln;
+
+        // Warm-up: layer lo's pre-MoE, both lanes.
+        let _t_pre_warm = LayerHostTimer::start(&LH_PRE);
+        self.stage_engram_lane(bd_a, lo, engram_rows, 0, b_a)?;
+        self.range_pre_late(0, lo, bd_a, bi_a, bd_b, bi_b, sd, si, &mut state.layers[lo], weights, pos0_a, tokens_a, vis_a,
+            stats_a.as_deref_mut(), pg, mode_of(lo), pend)?;
+        if b_b > 0 {
+            self.stage_engram_lane(bd_b, lo, engram_rows, b_a, b_b)?;
+            self.range_pre_late(1, lo, bd_b, bi_b, bd_a, bi_a, sd, si, &mut state.layers[lo], weights, pos0_b, tokens_b, vis_b,
+                None, pg, mode_of(lo), pend)?;
+        }
+        drop(_t_pre_warm);
+
+        // Steady state: post_X(L) then pre_X(L+1), lane A then lane B (the plain loop's order).
+        for layer in lo..(hi - 1) {
+            let hot_cur = prefill_hot_active(&weights.dgpu_layers[layer], &weights.igpu_layers[layer], bd_a, sd);
+            let kv_src_next = crate::config::kv_source_of(layer + 1);
+            if let Some(src) = kv_src_next {
+                let st = state.layers[src].compressor.take();
+                state.layers[layer + 1].compressor = st;
+            }
+            let _t_post = LayerHostTimer::start(&LH_POST);
+            self.range_post_late(0, layer, bd_a, bi_a, sd, si, weights, pg, pend, b_a, hot_cur)?;
+            drop(_t_post);
+            std::mem::swap(&mut bd_a.residual, &mut bd_a.residual_next);
+            let _t_eng = LayerHostTimer::start(&LH_ENGRAM);
+            self.stage_engram_lane(bd_a, layer + 1, engram_rows, 0, b_a)?;
+            drop(_t_eng);
+            let _t_pre = LayerHostTimer::start(&LH_PRE);
+            self.range_pre_late(0, layer + 1, bd_a, bi_a, bd_b, bi_b, sd, si, &mut state.layers[layer + 1], weights, pos0_a, tokens_a,
+                vis_a, stats_a.as_deref_mut(), pg, mode_of(layer + 1), pend)?;
+            drop(_t_pre);
+            if b_b > 0 {
+                let _t_post_b = LayerHostTimer::start(&LH_POST);
+                self.range_post_late(1, layer, bd_b, bi_b, sd, si, weights, pg, pend, b_b, hot_cur)?;
+                drop(_t_post_b);
+                std::mem::swap(&mut bd_b.residual, &mut bd_b.residual_next);
+                let _t_eng_b = LayerHostTimer::start(&LH_ENGRAM);
+                self.stage_engram_lane(bd_b, layer + 1, engram_rows, b_a, b_b)?;
+                drop(_t_eng_b);
+                let _t_pre_b = LayerHostTimer::start(&LH_PRE);
+                self.range_pre_late(1, layer + 1, bd_b, bi_b, bd_a, bi_a, sd, si, &mut state.layers[layer + 1], weights, pos0_b, tokens_b,
+                    vis_b, None, pg, mode_of(layer + 1), pend)?;
+                drop(_t_pre_b);
+            }
+            if let Some(src) = kv_src_next {
+                let st = state.layers[layer + 1].compressor.take();
+                state.layers[src].compressor = st;
+            }
+        }
+
+        // Cool-down: the last layer's post, both lanes (a KvSourceOnly last layer has none).
+        let last = hi - 1;
+        if mode_of(last) != CedMode::KvSourceOnly {
+            let hot_last = prefill_hot_active(&weights.dgpu_layers[last], &weights.igpu_layers[last], bd_a, sd);
+            let _t_post_last = LayerHostTimer::start(&LH_POST);
+            self.range_post_late(0, last, bd_a, bi_a, sd, si, weights, pg, pend, b_a, hot_last)?;
+            std::mem::swap(&mut bd_a.residual, &mut bd_a.residual_next);
+            if b_b > 0 {
+                self.range_post_late(1, last, bd_b, bi_b, sd, si, weights, pg, pend, b_b, hot_last)?;
+                std::mem::swap(&mut bd_b.residual, &mut bd_b.residual_next);
+            }
+            drop(_t_post_last);
+        }
+        Ok(())
+    }
+
+    /// Pre-MoE of lane `lane` at `layer` in a late range pass: chain, route, prep; then the LATE join of the other
+    /// lane's parked unit (the immediately preceding pre: lanes alternate), AFTER this unit's prep and BEFORE its launch
+    /// (rev 3, 1; the window pass's `Op::Pre`); then the launch. A unit with late ids parks its carry in `pend[lane]`.
+    #[allow(clippy::too_many_arguments)]
+    fn range_pre_late(
+        &self,
+        lane: usize,
+        layer: usize,
+        bd: &mut BatchDgpuScratch,
+        bi: &mut BatchIgpuScratch,
+        bdo: &mut BatchDgpuScratch,
+        bio: &mut BatchIgpuScratch,
+        sd: &mut BatchDgpuShared,
+        si: &mut BatchIgpuShared,
+        ls: &mut HetLayerState,
+        weights: &HetModelWeights,
+        pos0: u32,
+        tokens: &[i32],
+        vis: Option<&[(u32, u32)]>,
+        stats: Option<&mut PrefillStats>,
+        pg: &mut super::expert_pager::ExpertPager,
+        ced: CedMode,
+        pend: &mut [Option<(usize, PreMoeCarry)>; 2],
+    ) -> eyre::Result<()> {
+        let (dlw, ilw) = (&weights.dgpu_layers[layer], &weights.igpu_layers[layer]);
+        let sev = &self.sync_events_lane(lane).layers[layer];
+        let rows = RowLayout::Contiguous;
+        let mut c = self.pre_moe_chain(bd, bi, sd, si, ls, dlw, ilw, pos0, tokens, vis, stats, sev, Some(&mut *pg), ced, &rows)?;
+        c.lane = lane;
+        self.pre_moe_route(&mut c, bd, sd, sev, Some(&mut *pg), &rows)?;
+        // The join's claim cutoff, BEFORE ensure(t): it must not evict a slot this unit's ensure touches (review r3 #1).
+        let tk = pg.tick();
+        self.pre_moe_prep(&mut c, bd, bi, sd, si, dlw, ilw, sev, Some(&mut *pg))?;
+        let other = 1 - lane;
+        if let Some((lp, cp)) = pend[other].take() {
+            self.late_join_unit(cp, bdo, bio, sd, si, &weights.dgpu_layers[lp], &weights.igpu_layers[lp],
+                &self.sync_events_lane(other).layers[lp], pg, tk)?;
+        }
+        self.pre_moe_launch(&mut c, bd, bi, sd, si, dlw, ilw, sev, Some(&mut *pg))?;
+        if !c.late.is_empty() {
+            if pend[lane].is_some() {
+                return Err(eyre!("late range pass L{layer} lane {lane}: the lane's previous late unit was never joined"));
+            }
+            pend[lane] = Some((layer, c));
+        }
+        Ok(())
+    }
+
+    /// Post-MoE of lane `lane` at `layer` in a late range pass: the unit's own LATE join first if no later pre took it
+    /// (the window pass's last-task join in `Op::Post`), then `forward_layer_post_moe_v2`.
+    #[allow(clippy::too_many_arguments)]
+    fn range_post_late(
+        &self,
+        lane: usize,
+        layer: usize,
+        bd: &mut BatchDgpuScratch,
+        bi: &mut BatchIgpuScratch,
+        sd: &mut BatchDgpuShared,
+        si: &mut BatchIgpuShared,
+        weights: &HetModelWeights,
+        pg: &mut super::expert_pager::ExpertPager,
+        pend: &mut [Option<(usize, PreMoeCarry)>; 2],
+        b: usize,
+        hot: bool,
+    ) -> eyre::Result<()> {
+        if let Some((lp, cp)) = pend[lane].take() {
+            if lp != layer {
+                return Err(eyre!("late range pass: lane {lane}'s pending late unit is L{lp}, its post is L{layer}"));
+            }
+            let tk = pg.tick();
+            self.late_join_unit(cp, bd, bi, sd, si, &weights.dgpu_layers[lp], &weights.igpu_layers[lp],
+                &self.sync_events_lane(lane).layers[lp], pg, tk)?;
+        }
+        self.forward_layer_post_moe_v2(bd, b as u32, &self.sync_events_lane(lane).layers[layer], hot)
+    }
+
     /// Chunked prefill driver. Processes `tokens` (length T)
     /// through the v2 batched pipeline in chunks of CHUNK_SIZE=B_MAX. State
     /// carries across chunks via `state.layers[*].{kv_cache,n_raw,compressor}`
@@ -3630,6 +4130,147 @@ impl HeterogeneousEngine {
         Ok(out_logits)
     }
 
+
+    /// Fusion group G4: the decode shared expert with its input quantize and the late FFN mixes in ONE
+    /// launch (`G4Shared::launch_qmix`, ahead of the GEMVs: the mixes read only `after_attn_hc`, and
+    /// their `split` / carry are first read by the FFN combine and the next collapse), then the
+    /// shared expert's GEMVs exactly as `issue_shared_expert_prefill` issues them on the direct dp4a
+    /// arm. Bit-identical to that + the `mhc_mix_ffn_late` launch. All of it is attributed to
+    /// `dgpu.shared_expert` (k.shared_expert.g4_qmix): the late mixes' time moves there from
+    /// `dgpu.mhc_mix_ffn_late`.
+    fn issue_g4(&self, sd: &mut BatchDgpuShared, bd: &mut BatchDgpuScratch, dlw: &DgpuLayerWeights, b: u32) -> eyre::Result<()> {
+        let de = &self.dgpu;
+        let _t_shared = de.events.stage("dgpu.shared_expert", &de.compute)?;
+        {
+            let _t = de.events.stage("k.shared_expert.g4_qmix", &de.compute)?;
+            de.g4.launch_qmix(
+                &de.compute,
+                crate::g4_shared::G4Quant { xq: &mut sd.xq_n_embd, xscale: &mut sd.xscale_n_embd, x: &bd.ffn_input_norm, n: N_EMBD },
+                crate::g4_shared::G4Mix {
+                    weight: &dlw.hc_ffn_fn.buffer,
+                    x: &bd.after_attn_hc,
+                    scale: &dlw.hc_ffn_scale,
+                    base: &dlw.hc_ffn_base,
+                    split_out: &mut bd.split,
+                    mix_out: &mut sd.mix,
+                    counters: &mut sd.mhc_counters,
+                    carry: &mut bd.hc_pre_carry,
+                    write_carry: true,
+                    rms_eps: RMS_EPS,
+                    sinkhorn_iters: SINKHORN_ITERS,
+                    sinkhorn_eps: SINKHORN_EPS,
+                },
+                b,
+            )?;
+        }
+        if shared_fused_for(b) {
+            let _t = de.events.stage("k.shared_expert.fused_gateup", &de.compute)?;
+            de.shared_fused.launch(
+                &de.compute, &mut sd.mid_sh_xq, &mut sd.mid_sh_xscale, &dlw.shared.gate.buffer, &dlw.shared.up.buffer,
+                &sd.xq_n_embd, &sd.xscale_n_embd, N_EMBD, N_FF_SHARED, b, crate::config::SWIGLU_CLAMP_EXP,
+            )?;
+        } else {
+            {
+                let _t = de.events.stage("k.shared_expert.gate_matvec", &de.compute)?;
+                super::dispatch::dense_gemm_prefill(
+                    de, &de.compute, &mut sd.gate_sh, &dlw.shared.gate, &sd.xq_n_embd, &sd.xscale_n_embd, &sd.kq_ffn_q8k,
+                    Some((&sd.x16_n_embd, super::batch_scratch::f16_pitch(N_EMBD))), b, N_FF_SHARED, N_EMBD,
+                )?;
+            }
+            {
+                let _t = de.events.stage("k.shared_expert.up_matvec", &de.compute)?;
+                super::dispatch::dense_gemm_prefill(
+                    de, &de.compute, &mut sd.up_sh, &dlw.shared.up, &sd.xq_n_embd, &sd.xscale_n_embd, &sd.kq_ffn_q8k,
+                    Some((&sd.x16_n_embd, super::batch_scratch::f16_pitch(N_EMBD))), b, N_FF_SHARED, N_EMBD,
+                )?;
+            }
+            {
+                let _t = de.events.stage("k.shared_expert.swiglu", &de.compute)?;
+                de.swiglu.launch_clamped(&de.compute, &mut sd.mid_sh, &sd.gate_sh, &sd.up_sh, b * N_FF_SHARED, crate::config::SWIGLU_CLAMP_EXP)?;
+            }
+            {
+                let _t = de.events.stage("k.shared_expert.quantize_mid", &de.compute)?;
+                de.q8.quantize_input_batched(&de.compute, &mut sd.mid_sh_xq, &mut sd.mid_sh_xscale, &sd.mid_sh, N_FF_SHARED, b)?;
+            }
+        }
+        {
+            let _t = de.events.stage("k.shared_expert.down_matvec", &de.compute)?;
+            super::dispatch::dense_gemm_prefill(
+                de, &de.compute, &mut bd.ffn_shared, &dlw.shared.down, &sd.mid_sh_xq, &sd.mid_sh_xscale, &sd.kq_mid_q8k,
+                Some((&sd.mid_sh16, super::batch_scratch::f16_pitch(N_FF_SHARED))), b, N_EMBD, N_FF_SHARED,
+            )?;
+        }
+        G4_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// `V41_DGPU_SX_DEFER`: dispatch lane `lane`'s deferred shared expert, if any -- the call its
+    /// chain (or `pre_moe_prep`) skipped, with the same layer / rows / dump position, enqueued now on
+    /// `de.compute` as DIRECT launches: the stage-graph path is bypassed (`graphs_ok = false`)
+    /// whatever `V41_MS_GRAPHS` reads by now -- the entry was only created with graphs off (asserted),
+    /// and the flush must not start capturing because the live knob flipped in between. `Ok(false)`
+    /// = nothing was pending. The entry is taken BEFORE the launches, so an error inside them can
+    /// never dispatch it twice. `SX_TEST_SKIP` (negative control) drops it instead.
+    fn sx_flush(
+        &self,
+        bd: &mut BatchDgpuScratch,
+        sd: &mut BatchDgpuShared,
+        weights: &HetModelWeights,
+        lane: usize,
+        why: SxFlush,
+    ) -> eyre::Result<bool> {
+        let Some(p) = bd.sx_pending.take() else { return Ok(false) };
+        let dlw = weights
+            .dgpu_layers
+            .get(p.layer as usize)
+            .filter(|d| d.layer_idx == p.layer)
+            .ok_or_else(|| eyre!("sx_flush: no dGPU weights with layer_idx {} for the deferred shared expert ({:?})", p.layer, p.kind))?;
+        if p.graphs_at_defer {
+            return Err(eyre!("sx_flush: L{} lane {lane}: a shared expert deferred with graphs ON ({:?}); deferral is graphs-off only", p.layer, p.kind));
+        }
+        if SX_TEST_SKIP.load(std::sync::atomic::Ordering::Relaxed) {
+            // TEST ONLY (negative control): never launched; the combine reads a stale `ffn_shared`.
+            SX_TEST_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(false);
+        }
+        let _ctx = super::trace::ctx_layer(p.layer as usize, lane);
+        self.set_current_cached(self.dgpu.device)?;
+        // stage_b's `g.shared_expert` accounting as the in-place graphs-off call kept it
+        // (`stage_cap_ctx`: C_UNCAPTURED for a non-legacy (stage, rows, topology) under stage_b keys).
+        if p.kind == SxKind::Chain && p.cap_ok && self.stage_b.mode() == super::arena_ctx::GraphMode::StageB {
+            let (_, topo) = self.arena_ctx_entry(dlw, bd);
+            if !self.stage_b.is_legacy("g.shared_expert", p.b, topo) {
+                self.stage_b.count("g.shared_expert", super::arena_ctx::C_UNCAPTURED);
+            }
+        }
+        // `graphs_ok = false`: `stage_cap` returns a Direct source before any graph lookup or capture
+        // (no `stage_b` context entry, no `ensure`); the same kernels the graphs-off chain launched.
+        match p.kind {
+            SxKind::G4 => self.issue_g4(sd, bd, dlw, p.b)?,
+            SxKind::Chain => self.issue_shared_expert_prefill(sd, bd, dlw, p.b, p.layer as usize, p.dump_pos, false, false)?,
+            SxKind::Presubmit => self.issue_shared_expert_prefill(sd, bd, dlw, p.b, p.layer as usize, p.dump_pos, false, true)?,
+        }
+        SX_FLUSHED[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// `V41_DGPU_SX_DEFER`, trigger (a): lane `except` just enqueued a chain; dispatch every other
+    /// lane's deferred shared expert behind it (lane order). Trigger (d): `except = usize::MAX`.
+    fn sx_flush_others(
+        &self,
+        lanes: &mut [(&mut BatchDgpuScratch, &mut BatchIgpuScratch, &mut RowTablesDev)],
+        sd: &mut BatchDgpuShared,
+        weights: &HetModelWeights,
+        except: usize,
+        why: SxFlush,
+    ) -> eyre::Result<()> {
+        for (j, (bd, _, _)) in lanes.iter_mut().enumerate() {
+            if j != except {
+                self.sx_flush(bd, sd, weights, j, why)?;
+            }
+        }
+        Ok(())
+    }
 
     /// Stage 10, the batched shared expert, as a callable unit.
     ///
@@ -4410,9 +5051,11 @@ impl RbLayout {
 /// (`pre_moe_chain` -> `pre_moe_route` -> `pre_moe_prep` -> `pre_moe_launch`).
 /// Owned values only: no phase borrows the pager or the weights across a phase
 /// boundary, so the driver can interleave the other lane's phases in between.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PreMoeCarry {
     phase: PreMoePhase,
+    /// The rows are decode (`RowLayout::Arena`), set at route: what `prep` tells the pager (`set_prefill_rows`).
+    arena_rows: bool,
     pub layer: i32,
     pub b: u32,
     cs_n_used: usize,
@@ -4480,6 +5123,13 @@ pub struct PreMoeCarry {
     hot_active: bool,
     max_per_expert: u32,
     chunk_size: u32,
+    /// Box-1 LATE cold picks of this unit (`late_pass()`): read in the background, excluded from this unit's MoE and
+    /// from box 2's request, computed by the late pass joined at the start of the next unit (design rev 3).
+    late: Vec<u32>,
+    /// This launch IS the late pass (private remap of `lane`, no push, pins `ids` = the late ids).
+    late_mode: bool,
+    /// The lane this unit runs on (selects the private late remap).
+    lane: usize,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -5054,6 +5704,21 @@ impl HeterogeneousEngine {
     /// Replies are matched by seq and box 2 may answer out of order (it parks a
     /// request that is paging, `REQ_FLAG_OOO`), so a lane posts as soon as ITS
     /// reply is in; some lane's reply always arrives, so the loop cannot stall.
+    ///
+    /// `V41_DGPU_SX_DEFER` (live, default off; SAMPLED ONCE here per step, see below): each lane's
+    /// shared expert is DISPATCHED later
+    /// on the same stream instead of at the end of its chain (`SxPending`): (a) right after
+    /// another lane's chain is enqueued, (d) when the loop finds nothing ready and `de.compute` has
+    /// drained (the dGPU idles anyway), or (b) right before the lane's own Post. Same kernels, same
+    /// inputs, same outputs. Nothing is ever launched at the exit: this wrapper DROPS whatever an
+    /// error exit left pending (the step is discarded; the context may be faulted).
+    ///
+    /// The knob is read ONCE, here, and the body holds that value (`bd.sx_defer` of every lane) for
+    /// every lane-layer of the step: a flip in the knob file lands at the next step. The flushes and
+    /// the exit rules never read the knob (they act on what is pending), so an on step and an off
+    /// step can follow in any order: each starts and ends with nothing pending (asserted). The
+    /// sample of a step that ended normally is published for its `ms.step` line
+    /// ([`sx_step_sampled`], `sx_on`).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_arena_ready_first(
         &self,
@@ -5066,7 +5731,66 @@ impl HeterogeneousEngine {
         input_hcs: &[Vec<f32>],
         tokens: &[i32],
         engram_rows: &mut LazyEngramRows<'_>,
+        pager: Option<&mut super::expert_pager::ExpertPager>,
+    ) -> eyre::Result<Vec<RowTables>> {
+        // `V41_DGPU_SX_DEFER`: the step's ONE read (an atomic load), held for all of it.
+        let sx_on = crate::knobs::DGPU_SX_DEFER.on();
+        let r = self.forward_step_arena_ready_first_body(lanes, sd, si, arena, rows, weights, input_hcs, tokens, engram_rows, pager, sx_on);
+        // Nothing deferred outlives the driver, and nothing is LAUNCHED here. A normal end has none
+        // left (every lane's last Post flushed its own, checked in the body before its final sync);
+        // an error exit (any `?` in the body, between a deferral and its flush included) DROPS
+        // them: the step is discarded, `ffn_shared` & co. are per-lane buffers the next step
+        // rewrites before reading, and launching onto a possibly faulted context is exactly wrong.
+        let mut stale: Vec<String> = Vec::new();
+        // A normal end: every lane must still hold the step's sample (nothing re-decides mid-step).
+        let mut resampled: Vec<usize> = Vec::new();
+        for (j, (bd, _, _)) in lanes.iter_mut().enumerate() {
+            if let Some(p) = bd.sx_pending.take() {
+                SX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                stale.push(format!("lane {j} L{} ({:?})", p.layer, p.kind));
+            }
+            if r.is_ok() && bd.sx_defer != sx_on {
+                resampled.push(j);
+            }
+            bd.sx_defer = false;
+        }
+        let r = match r {
+            Ok(_) if !stale.is_empty() => Err(eyre!(
+                "forward_step_arena_ready_first: a normal end left deferred shared experts pending (dropped): {}", stale.join(", ")
+            )),
+            Ok(_) if !resampled.is_empty() => Err(eyre!(
+                "forward_step_arena_ready_first: lanes {resampled:?} ended the step with sx_defer != the step's V41_DGPU_SX_DEFER sample ({sx_on}): \
+                 the per-step sample changed mid-step (a bug)"
+            )),
+            Err(e) => {
+                if !stale.is_empty() {
+                    tracing::warn!(dropped = %stale.join(", "), "V41_DGPU_SX_DEFER: error exit, deferred shared experts dropped (not launched)");
+                }
+                Err(e)
+            }
+            r => r,
+        };
+        // The `ms.step` line's `sx_on`: this step's sample when it ended normally, else -1 (no step
+        // line follows an error; a later non-ready-first step must not inherit it).
+        SX_STEP_ON.store(if r.is_ok() { sx_on as i8 } else { -1 }, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_step_arena_ready_first_body(
+        &self,
+        lanes: &mut [(&mut BatchDgpuScratch, &mut BatchIgpuScratch, &mut RowTablesDev)],
+        sd: &mut BatchDgpuShared,
+        si: &mut BatchIgpuShared,
+        arena: &mut KvArena,
+        rows: &StepRows,
+        weights: &HetModelWeights,
+        input_hcs: &[Vec<f32>],
+        tokens: &[i32],
+        engram_rows: &mut LazyEngramRows<'_>,
         mut pager: Option<&mut super::expert_pager::ExpertPager>,
+        // `V41_DGPU_SX_DEFER`, sampled once by the wrapper for this whole step.
+        sx_on: bool,
     ) -> eyre::Result<Vec<RowTables>> {
         self.remote_set_phase_busy_poll(true);
         super::b2_mirror::begin_step();
@@ -5121,6 +5845,23 @@ impl HeterogeneousEngine {
             let (lo, hi) = (offs[i], offs[i + 1]);
             let t = all_tables.rows(lo, hi);
             dev.upload(&t, &self.dgpu.compute)?;
+            // G6: nothing deferred survives a step (an aborted one leaves its combine behind).
+            bd.g6_pending = None;
+            bd.g6_allow = None;
+            // `V41_DGPU_SX_DEFER`: every exit of this driver clears `sx_pending` (flushed by the
+            // Posts, or dropped by the wrapper on an error), and no other driver defers: an entry
+            // here is a bug, never a leftover to tolerate.
+            if let Some(p) = bd.sx_pending {
+                return Err(eyre!("forward_step_arena_ready_first: lane {i} starts a step with the shared expert of L{} ({:?}) still deferred (a bug: every exit clears it)", p.layer, p.kind));
+            }
+            // ... and resets `sx_defer` (no other driver sets it): one still set here would let
+            // another driver's chains defer with nobody to flush them.
+            if bd.sx_defer {
+                return Err(eyre!("forward_step_arena_ready_first: lane {i} starts a step with sx_defer still set (a bug: every exit resets it)"));
+            }
+            // The wrapper's ONE sample for the step (never re-read below: a live flip lands at the
+            // next step, so no lane-layer of this one can defer without its flush or flush twice).
+            bd.sx_defer = sx_on;
             for (k, hc) in input_hcs[lo..hi].iter().enumerate() {
                 let mut slot = bd.residual.slice_view_mut(k * HC_DIM as usize, HC_DIM as usize);
                 slot.copy_from_host(hc)?;
@@ -5145,26 +5886,34 @@ impl HeterogeneousEngine {
         macro_rules! chain {
             ($i:expr, $l:expr) => {{
                 let (i, l): (usize, usize) = ($i, $l);
-                let _ctx = super::trace::ctx_layer(l, i);
-                let (lo, hi) = (offs[i], offs[i + 1]);
-                let (bd, bi, dev) = &mut lanes[i];
-                stage(self, bd, l, lo, hi - lo)?;
-                let t = &tables[i];
-                let sev = &self.sync_events_lane(i).layers[l];
-                // `lh.pre_moe` on the arena driver = the chain enqueue's host
-                // time (the verify path's `LH_PRE` scopes never ran here).
-                let _t_pre = LayerHostTimer::start(&LH_PRE);
-                let mut c = arena.state.with_kv_source(l, |ls| {
-                    let rl = RowLayout::Arena { tables: t, dev: &**dev, next_router: weights.dgpu_layers.get(l + 1), next_router2: weights.dgpu_layers.get(l + 2) };
-                    self.pre_moe_chain(bd, bi, sd, si, ls, &weights.dgpu_layers[l], &weights.igpu_layers[l], 0, &tokens[lo..hi], None, None,
-                        sev, pager.as_deref_mut(), CedMode::Exact, &rl)
-                })?;
-                // Look-ahead hints read SHARED scratch (`sd.look_sel*`) that the
-                // other lane's chain may overwrite before this lane routes (the
-                // copy path; the readback pack captures them in stream order).
-                c.lookahead_hints_ok = false;
-                // Lanes are not in lockstep: never hold the daemon for a partner.
-                c.partner_follows = false;
+                let (c, t_pre) = {
+                    let _ctx = super::trace::ctx_layer(l, i);
+                    let (lo, hi) = (offs[i], offs[i + 1]);
+                    let (bd, bi, dev) = &mut lanes[i];
+                    stage(self, bd, l, lo, hi - lo)?;
+                    let t = &tables[i];
+                    let sev = &self.sync_events_lane(i).layers[l];
+                    // `lh.pre_moe` on the arena driver = the chain enqueue's host
+                    // time (the verify path's `LH_PRE` scopes never ran here).
+                    let t_pre = LayerHostTimer::start(&LH_PRE);
+                    let mut c = arena.state.with_kv_source(l, |ls| {
+                        let rl = RowLayout::Arena { tables: t, dev: &**dev, next_router: weights.dgpu_layers.get(l + 1), next_router2: weights.dgpu_layers.get(l + 2) };
+                        self.pre_moe_chain(bd, bi, sd, si, ls, &weights.dgpu_layers[l], &weights.igpu_layers[l], 0, &tokens[lo..hi], None, None,
+                            sev, pager.as_deref_mut(), CedMode::Exact, &rl)
+                    })?;
+                    // Look-ahead hints read SHARED scratch (`sd.look_sel*`) that the
+                    // other lane's chain may overwrite before this lane routes (the
+                    // copy path; the readback pack captures them in stream order).
+                    c.lookahead_hints_ok = false;
+                    // Lanes are not in lockstep: never hold the daemon for a partner.
+                    c.partner_follows = false;
+                    (c, t_pre)
+                };
+                // `V41_DGPU_SX_DEFER` trigger (a): the other lanes' deferred shared experts go
+                // BEHIND this chain (its router -> box-2 submit no longer queues behind them).
+                // Host time inside `lh.pre_moe` (`t_pre` ends after it).
+                self.sx_flush_others(lanes, sd, weights, i, SxFlush::OtherChain)?;
+                drop(t_pre);
                 c
             }};
         }
@@ -5190,8 +5939,16 @@ impl HeterogeneousEngine {
                 let _ctx = super::trace::ctx_layer(l, i);
                 let bl = (offs[i + 1] - offs[i]) as u32;
                 let (bd, _, _) = &mut lanes[i];
+                // `V41_DGPU_SX_DEFER` trigger (b): the combine (here, or G6's in the next chain)
+                // reads `ffn_shared`; dispatch this lane's deferred shared expert first (before the
+                // Post's wait on the MoE event, so it does not wait for it).
+                self.sx_flush(bd, sd, weights, i, SxFlush::Post)?;
                 let hot = prefill_hot_active(&weights.dgpu_layers[l], &weights.igpu_layers[l], bd, sd);
+                // G6: this lane's next call is its chain of layer l + 1 (Ph::Post below), so the Post
+                // may defer the combine into that chain's pre-attn launch.
+                bd.g6_allow = (l + 1 < n_layer).then_some(l as i32);
                 self.forward_layer_post_moe_v2(bd, bl, &self.sync_events_lane(i).layers[l], hot)?;
+                bd.g6_allow = None;
                 std::mem::swap(&mut bd.residual, &mut bd.residual_next);
             }};
         }
@@ -5331,11 +6088,26 @@ impl HeterogeneousEngine {
                 }
             }
             if !progressed {
+                // `V41_DGPU_SX_DEFER` trigger (d): nothing is ready (the host waits for routers or
+                // replies) and `de.compute` has DRAINED: a deferred shared expert runs now on an idle
+                // dGPU instead of waiting for (a) / (b). While the stream is still busy, (a) may yet
+                // put another lane's chain in front of it, so it waits.
+                if lanes.iter().any(|(bd, _, _)| bd.sx_pending.is_some()) && self.dgpu.compute.query()? {
+                    self.sx_flush_others(lanes, sd, weights, usize::MAX, SxFlush::Idle)?;
+                    continue;
+                }
                 spins += 1;
                 std::hint::spin_loop();
             }
         }
         READY_FIRST_SPINS.fetch_add(spins, std::sync::atomic::Ordering::Relaxed);
+        // `V41_DGPU_SX_DEFER`: every lane's last Post dispatched its own (trigger b); one still
+        // pending here is a bug (the wrapper drops it, nothing is launched at the exit).
+        for (j, (bd, _, _)) in lanes.iter().enumerate() {
+            if let Some(p) = bd.sx_pending {
+                return Err(eyre!("forward_step_arena_ready_first: lane {j} ended the step with the shared expert of L{} ({:?}) still deferred (its last Post did not flush it)", p.layer, p.kind));
+            }
+        }
         self.dgpu.compute.synchronize()?;
         self.note_fwd_sync();
         Ok(tables)
@@ -5388,6 +6160,76 @@ impl HeterogeneousEngine {
     /// `sd` / `si` buffer is dead (last read on de.compute / ie.compute
     /// in program order) by the time this returns.
     #[allow(clippy::too_many_arguments)]
+    /// The LATE join of a unit (design rev 3, 2.2), at the start of the next unit (or in its own Post for the last task):
+    /// land its late reads, upload the lane's private remap, run the late MoE pass (the unit's own launch body over the
+    /// real selection, `split_cap = N_EXPERT_USED`, into `bi.late_moe`), add it into `bi.ffn_moe`, then the deferred
+    /// push. `c` is the unit's carry after its launch.
+    #[allow(clippy::too_many_arguments)]
+    fn late_join_unit(
+        &self,
+        mut c: PreMoeCarry,
+        bd: &mut BatchDgpuScratch,
+        bi: &mut BatchIgpuScratch,
+        sd: &mut BatchDgpuShared,
+        si: &mut BatchIgpuShared,
+        dlw: &DgpuLayerWeights,
+        ilw: &IgpuLayerWeights,
+        sev: &super::engine::LayerSyncEvents,
+        pg: &mut super::expert_pager::ExpertPager,
+        call_tick: u64,
+    ) -> eyre::Result<()> {
+        let (layer, b, cs_n_embd, cs_n_used) = (c.layer, c.b, c.cs_n_embd, c.cs_n_used);
+        let late = std::mem::take(&mut c.late);
+        LATE_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.set_current_cached(self.igpu.device)?;
+        let ie = &self.igpu;
+        let landed = pg.late_join(layer, &late, call_tick, &ie.compute)?;
+        if landed.len() != late.len() || landed.iter().zip(&late).any(|(a, &e)| a.0 != e || pg.resident_slot(layer, e) != Some(a.1)) {
+            return Err(eyre!("L{layer}: late join landed {landed:?} for {late:?} (three-way exactly-once)"));
+        }
+        pg.late_remap_upload(c.lane, &landed, &ie.compute)?;
+        let n = (b as usize) * cs_n_embd;
+        if bi.late_moe.as_ref().is_none_or(|x| x.len() < bi.ffn_moe.len()) {
+            // Normally allocated at the pass start (review r3 #9); grown here only if the lane grew.
+            bi.late_moe = Some(v4flash_hip::DeviceBuffer::new(self.igpu.device.id, bi.ffn_moe.len())?);
+        }
+        if crate::knobs::PREFILL_COLD_LATE_SKIP.on() {
+            // GATE ONLY negative control: the late contribution is dropped.
+            pg.pin_inflight(layer, &late, &ie.compute)?;
+            return self.moe_push_tail(bd, bi, sev, b, cs_n_embd, layer);
+        }
+        // The late pass: the unit's launch body again, its output swapped into `ffn_moe`'s place.
+        std::mem::swap(&mut bi.ffn_moe, bi.late_moe.as_mut().expect("allocated"));
+        c.phase = PreMoePhase::Prepped;
+        c.late_mode = true;
+        c.split_cap = cs_n_used as u32;
+        c.ids = late.clone();
+        let r = self.pre_moe_launch(&mut c, bd, bi, sd, si, dlw, ilw, sev, Some(pg));
+        std::mem::swap(&mut bi.ffn_moe, bi.late_moe.as_mut().expect("allocated"));
+        r?;
+        self.set_current_cached(self.igpu.device)?;
+        let ie = &self.igpu;
+        // GATE DIAGNOSTIC (`V41_PREFILL_COLD_LATE_DEBUG=1`, first 40 joins): the late output's and the main output's
+        // L2 norms before the add, and how many of the unit's picks are late.
+        static LATE_DBG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("V41_PREFILL_COLD_LATE_DEBUG").as_deref() == Ok("1"));
+        static LATE_DBG_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if *LATE_DBG && LATE_DBG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+            ie.compute.synchronize()?;
+            let mut lv = vec![0f32; n];
+            let mut mv = vec![0f32; n];
+            bi.late_moe.as_ref().expect("allocated").slice_view(0, n).copy_to_host(&mut lv)?;
+            bi.ffn_moe.slice_view(0, n).copy_to_host(&mut mv)?;
+            let l2 = |v: &[f32]| v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let nz_rows = lv.chunks(cs_n_embd).filter(|r| r.iter().any(|&x| x != 0.0)).count();
+            let late_picks = c.sel_host_audit.iter().filter(|&&e| e >= 0 && late.contains(&(e as u32))).count();
+            eprintln!("[late-dbg] L{layer} b={b} late_ids={} late_picks={late_picks} |late|={:.4e} |main|={:.4e} late_nonzero_rows={nz_rows} nan={}",
+                late.len(), l2(&lv), l2(&mv), lv.iter().any(|x| !x.is_finite()));
+        }
+        ie.vec_add.launch(&ie.compute, &mut bi.ffn_moe, bi.late_moe.as_ref().expect("allocated"), n as u32)?;
+        self.moe_push_tail(bd, bi, sev, b, cs_n_embd, layer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_layer_pre_moe_v2(
         &self,
         bd: &mut BatchDgpuScratch,
@@ -5423,6 +6265,87 @@ impl HeterogeneousEngine {
         self.pre_moe_launch(&mut c, bd, bi, sd, si, dlw, ilw, sev, pager)
     }
 
+    /// dGPU fusion group G1 (`V41_DGPU_G1_FUSED`): the router block of `pre_moe_chain` as ONE
+    /// `G1RouterBlock` launch on `de.compute` -- the same operands, outputs and pack words as the
+    /// chain it replaces there (collapse -> router + look-ahead -> prior -> top-ks -> Q8_K -> pack ->
+    /// M62). `rb` is the pack layout the chain's `PackPlan` produced (not launched under G1).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_g1(
+        &self,
+        de: &super::engine::DeviceEngine,
+        bd: &mut BatchDgpuScratch,
+        sd: &mut BatchDgpuShared,
+        dlw: &DgpuLayerWeights,
+        look_next: Option<&DgpuLayerWeights>,
+        rb: &RbLayout,
+        prior_on: bool,
+        sub3: bool,
+        remote_split_on: bool,
+        layer: u32,
+        b: u32,
+        n_used: u32,
+    ) -> eyre::Result<()> {
+        use crate::g1_router_block::{G1Collapse, G1Io, G1Look, G1PackOffsets, G1Prior, PK_NONE};
+        let off = |s: Option<(u32, u32)>| s.map_or(PK_NONE, |(o, _)| o);
+        let offsets = G1PackOffsets {
+            sel: off(rb.sel),
+            look: off(rb.look),
+            look_ew: off(rb.look_ew),
+            orig: off(rb.orig),
+            range: off(rb.range),
+            ew: off(rb.ew),
+            xq: off(rb.xq),
+        };
+        if rb.packed && (rb.look2.is_some() || rb.alts.is_some() || rb.alt_w.is_some()) {
+            return Err(eyre!("L{layer}: G1 packs no look2 / alternatives (g1_on excludes them)"));
+        }
+        let mut bank = self.sel_stats_bank(true);
+        let io = G1Io {
+            collapse: G1Collapse {
+                x: &bd.after_attn_hc,
+                carry: &bd.hc_pre_carry,
+                norm_w: &dlw.ffn_norm,
+                cur_out: &mut sd.ffn_cur,
+                norm_out: &mut bd.ffn_input_norm,
+                rms_eps: RMS_EPS,
+            },
+            w0: &dlw.ffn_gate_inp.buffer,
+            bias0: dlw.router_bias_dev.as_ref(),
+            logits0: &mut sd.router_logits,
+            look: look_next.map(|nl| G1Look {
+                w: &nl.ffn_gate_inp.buffer,
+                bias: nl.router_bias_dev.as_ref(),
+                logits: &mut sd.router_logits2,
+                sel: &mut sd.look_sel,
+                ew: &mut sd.look_ew,
+            }),
+            prior: if prior_on {
+                Some(G1Prior {
+                    host: &bd.prior_pin,
+                    host_off: layer as usize * N_EXPERT as usize,
+                    dev: &mut bd.d_prior,
+                    n_protect: super::b2_mirror::protect(),
+                    dry: super::b2_mirror::dry(),
+                })
+            } else {
+                None
+            },
+            sel: &mut bd.d_selected,
+            ew: &mut bd.d_ew,
+            orig_sel: if sub3 { Some(&mut bd.d_orig_sel) } else { None },
+            range: if sub3 { Some(&mut bd.d_range) } else { None },
+            xq: if remote_split_on { bd.remote_xq_lane.as_mut() } else { None },
+            pack: if rb.packed { Some((&mut bd.rb_pack, offsets)) } else { None },
+            sel_bank: bank.as_deref_mut().map(|g| (g, layer * N_EXPERT)),
+            done: None,
+            n_used,
+            scale: EXPERT_WEIGHT_SCALE,
+            weight_eps: ROUTER_WEIGHT_EPS,
+            b,
+        };
+        de.g1.launch(&de.compute, io)
+    }
+
     pub fn pre_moe_chain(
         &self,
         bd: &mut BatchDgpuScratch,
@@ -5451,6 +6374,11 @@ impl HeterogeneousEngine {
         rows: &RowLayout<'_>,
     ) -> eyre::Result<PreMoeCarry> {
         let layer = dlw.layer_idx;
+        // `V41_DGPU_SX_DEFER`: the lane's previous shared expert was dispatched by its Post (the
+        // driver flushes before every Post); one still pending here means a driver skipped that.
+        if let Some(p) = bd.sx_pending {
+            return Err(eyre!("L{layer}: the shared expert of layer {} ({:?}) is still deferred at this lane's next chain (a driver skipped its flush)", p.layer, p.kind));
+        }
         let arena: Option<(&RowTables, &RowTablesDev)> = match &rows {
             RowLayout::Arena { tables, dev, .. } => Some((*tables, *dev)),
             RowLayout::Contiguous => None,
@@ -5482,6 +6410,52 @@ impl HeterogeneousEngine {
                 return Err(eyre!("L{layer}: arena tables have no store for this layer"));
             }
         }
+        // Fusion group G6: a combine the previous layer's Post deferred into this launch. Taken
+        // before anything here reads `bd.residual` (the MTP capture, Engram, dumps); flushed as the
+        // old combine where the fused launch does not apply, dropped when stale (an aborted step:
+        // the residual was re-uploaded since).
+        let g6_fused: Option<G6Pending> = match bd.g6_pending.take() {
+            None => None,
+            Some(p) if p.layer + 1 != layer as i32 || p.b as usize != tokens.len() => {
+                G6_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(pending = ?p, layer, rows = tokens.len(), "G6: stale deferred combine dropped");
+                None
+            }
+            Some(p) => {
+                let b = p.b;
+                let mhc_split_here = cap_ok
+                    && ms_mhc_split()
+                    && cfg!(feature = "v41")
+                    && ced != CedMode::KvSourceOnly
+                    && b <= super::batch_scratch::MHC_SPLIT_MAX_ROWS;
+                let fast_here = mhc_fast()
+                    && cfg!(feature = "v41")
+                    && mhc_arena_fused()
+                    && mhc_pre_scaled_for(b)
+                    && (b as usize) <= sd.mhc_counters.len();
+                // `stage_b` with graphs OFF (production) builds `ctx` for every arena lane-layer, but
+                // nothing reads the context slot then: it is read only by a stage_b graph (replayed or
+                // captured: `stage_cap_ctx` returns before `ensure` / `StageSrc::Ctx` unless
+                // `ms_graphs()`). The launch G6 replaces would only have CARRIED the entry into the
+                // slot (R2, `stage_b.carry`); skipping that leaves the shadow and the slot agreeing
+                // (both still the previous entry), so a later `ensure` (graphs flipped on) writes it.
+                // Graphs ON keeps the carrier path (G6 excluded, as before).
+                let ok = (ctx.is_none() || !ms_graphs())
+                    && !mhc_split_here
+                    && fast_here
+                    && layer != 0
+                    && dlw.engram.is_none()
+                    && ced == CedMode::Exact
+                    && !(bd.mtp_capture_rows > 0 && super::mtp::MtpState::src_slot(layer).is_some())
+                    && !super::engine::subtensor_dump_armed(layer as usize);
+                if ok {
+                    Some(p)
+                } else {
+                    self.g6_flush(bd, p)?;
+                    None
+                }
+            }
+        };
         // Per-row base arrays for this layer's store (None: contiguous, or a
         // dense layer). The `*_rows` launches take them; their `None` form is
         // byte-identical to the old entry points.
@@ -5697,7 +6671,8 @@ impl HeterogeneousEngine {
         //   compute: collapse with the OLD carry, rms_w; record hc_collapse_attn
         //   hc:      wait; carry := split; record hc_mixes_attn
         //   compute: waits hc_mixes_attn before `hc_post` (stage 7) reads split
-        let mhc_split = cap_ok
+        let mhc_split = g6_fused.is_none()
+            && cap_ok
             && ms_mhc_split()
             && cfg!(feature = "v41")
             && ced != CedMode::KvSourceOnly
@@ -5753,11 +6728,15 @@ impl HeterogeneousEngine {
             && mhc_arena_fused()
             && mhc_pre_scaled_for(b)
             && (b as usize) <= sd.mhc_counters.len();
-        let cap = self.stage_cap(de, "g.mhc_pre_attn", layer as usize, b, lane_ptr, cap_ok && !r1_attn)?;
+        let cap = self.stage_cap(de, "g.mhc_pre_attn", layer as usize, b, lane_ptr, cap_ok && !r1_attn && g6_fused.is_none())?;
         if r1_attn {
             self.stage_b.count("g.mhc_pre_attn", super::arena_ctx::C_DIRECT);
         }
-        if !cap.skip {
+        if let Some(p) = g6_fused {
+            // G6: the deferred combine + this sub-block (mixes, collapse, rms_w, carry) as ONE launch.
+            let _t = de.events.stage("k.mhc_pre_attn.g6", &de.compute)?;
+            self.launch_g6(bd, sd, dlw, p)?;
+        } else if !cap.skip {
         // `V41_MHC_FAST`: the whole sub-block (mixes, collapse, rms_w, carry
         // copy) as ONE bit-identical launch. The collapse reads the OLD carry;
         // the launch's last WG then writes carry := split, except on a CED
@@ -5972,10 +6951,96 @@ impl HeterogeneousEngine {
         // Stage 2: Q chain (BATCHED quantize + matvec + rms + ...)
         // ========================================================
         // M7 CED: a source-only call needs neither Q nor the window KV.
+        // `V41_DGPU_QKV_FRONT`: set when the two fused launches below replaced the q chain, the kv
+        // chain AND the window append (the kv stage and the append then launch nothing).
+        let mut qkv_front_used = false;
         if ced != CedMode::KvSourceOnly {
         let _t_q = de.events.stage("dgpu.q_chain", &de.compute)?;
         let cap = self.stage_cap_ctx(de, "g.q_chain", layer as usize, b, lane_ptr, cap_ok, ctx)?;
-        if !cap.skip {
+        if cap.is_direct()
+            && qkv_front_selected(
+                crate::knobs::DGPU_QKV_FRONT.on(),
+                cfg!(feature = "v41"),
+                b,
+                dlw.attn_q_a.dtype == v4flash_core::gguf::GgufType::Q8_0
+                    && dlw.attn_kv.dtype == v4flash_core::gguf::GgufType::Q8_0
+                    && dlw.attn_q_b.dtype == v4flash_core::gguf::GgufType::Q8_0,
+                super::dispatch::small_b_dense_dp4a(b),
+                prefill_f32_matvec(b),
+                prefill_f32_matvec_qb_wo(b) && std::env::var("QB_WMMA").is_err(),
+                dec_fuse(b),
+                kv_f16_roundtrip(),
+            )
+        {
+            // The window-append destination, exactly as the append block below derives it.
+            let (slot_per, slot_base) = match arena {
+                Some((t, d)) => {
+                    let dec = (layer as usize) >= crate::config::CED_DECODER_START;
+                    let slp = if dec { &t.slot_per_dec } else { &t.slot_per };
+                    let need = slp.iter().map(|&s| s as usize + 1).max().unwrap_or(0) * N_HEAD_DIM as usize;
+                    if ls.kv_cache.len() < need {
+                        return Err(eyre!(
+                            "L{layer}: arena raw append slot past the layer buffer ({} f16 < {need})",
+                            ls.kv_cache.len()
+                        ));
+                    }
+                    (Some(if dec { &d.slot_per_dec } else { &d.slot_per }), 0u32)
+                }
+                None => {
+                    let append_at = ls.raw_off + ls.n_raw;
+                    assert!(
+                        (append_at + b) as usize <= kv_cache_rows(),
+                        "kv_append OOB: raw_off={} + n_raw_before={} + b={b} > KV_CACHE_ROWS={}",
+                        ls.raw_off,
+                        ls.n_raw,
+                        kv_cache_rows(),
+                    );
+                    (None, append_at)
+                }
+            };
+            {
+                let _t = de.events.stage("k.q_chain.qkv_front_a", &de.compute)?;
+                de.qkv_front.launch_a(
+                    &de.compute,
+                    &mut sd.qr,
+                    &mut sd.kv_raw,
+                    &dlw.attn_q_a.buffer,
+                    &dlw.attn_kv.buffer,
+                    &sd.attn_input_norm,
+                    &mut sd.qr_normed,
+                    &mut sd.qr_xq,
+                    &mut sd.qr_xscale,
+                    &dlw.q_a_norm,
+                    RMS_EPS,
+                    &mut sd.qkv_front_ticket,
+                    b,
+                    crate::qkv_front::grid_a(b),
+                )?;
+            }
+            {
+                let _t = de.events.stage("k.q_chain.qkv_front_b", &de.compute)?;
+                let pos_v = bd.pos_per_b.slice_view(0, b as usize);
+                de.qkv_front.launch_b(
+                    &de.compute,
+                    &mut sd.q_normed,
+                    &dlw.attn_q_b.buffer,
+                    &sd.qr_xq,
+                    &sd.qr_xscale,
+                    &pos_v,
+                    &dlw.rope_params,
+                    &mut ls.kv_cache,
+                    &sd.kv_raw,
+                    &dlw.kv_a_norm,
+                    RMS_EPS,
+                    slot_per,
+                    slot_base,
+                    b,
+                )?;
+            }
+            qkv_front_used = true;
+            QKV_FRONT_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !cap.skip && !qkv_front_used {
         // `V41_DEC_SKIP_DEAD`: x16_n_embd is read only by the q_a f16x arm (Q8_0 and not
         // small-b dp4a, dense_gemm_prefill) and the kv f16x arm (!prefill_f32_matvec).
         let q_a_is_q8 = dlw.attn_q_a.dtype == v4flash_core::gguf::GgufType::Q8_0;
@@ -6241,6 +7306,8 @@ impl HeterogeneousEngine {
         // ========================================================
         // Stage 3: KV chain (BATCHED matvec + rms; per-token rope/fp8/f16rt)
         // ========================================================
+        // (`V41_DGPU_QKV_FRONT`: done by the fused launches above -- no stage, no capture.)
+        if !qkv_front_used {
         let _t_kv = de.events.stage("dgpu.kv_chain", &de.compute)?;
         let cap = self.stage_cap_ctx(de, "g.kv_chain", layer as usize, b, lane_ptr, cap_ok, ctx)?;
         if !cap.skip {
@@ -6382,6 +7449,7 @@ impl HeterogeneousEngine {
         }
         cap.end()?;
         drop(_t_kv);
+        } // !qkv_front_used
         } // ced != KvSourceOnly (stages 2-3)
         let _t_kv_append_comp = de.events.stage("dgpu.kv_append_compressor_serial", &de.compute)?;
         let mut n_raw_after: Vec<u32> = Vec::with_capacity(b as usize);
@@ -6501,7 +7569,9 @@ impl HeterogeneousEngine {
         // catastrophic divergences (KL up to 8.07 nats vs a 0.006 baseline) all
         // at lane B's first row, all at pos >= SWA_WINDOW, minimum pos exactly
         // 128 -- i.e. from the very first slide, and never before it.
-        if let Some((t, d)) = arena {
+        if qkv_front_used {
+            // `V41_DGPU_QKV_FRONT`: launch B stored these rows (same slots, same f16 bits).
+        } else if let Some((t, d)) = arena {
             // Per-row destination slots in the layer's arena buffer
             // (`KvArena::tables`: `region + raw_off + n_raw`, compaction before
             // the step keeps it inside the stream's region).
@@ -7464,6 +8534,42 @@ impl HeterogeneousEngine {
                 && n_comp_after.iter().any(|&v| v > INDEXER_TOP_K)
         };
         let _t_attn = de.events.stage("dgpu.attn_compute", &de.compute)?;
+        // `V41_ATTN_G3`: the attention block (meta + gather + attention + the output projection's
+        // inverse rope / heads quantize) as ONE launch, only where the chain would run exactly the
+        // kernels it replaces (see `attn_g3`). `g3_n_comp` is the chain's final n_comp_per.
+        let g3_sparse = ratio > 0 && (need_mask || s2_reuse);
+        // (Built only with the knob on. The live knob is read ONCE here, so a flip cannot split the
+        // lane-layer: an empty `g3_n_comp` fails `rows_ok` below.)
+        let g3_on = attn_g3();
+        let g3_n_comp: Vec<i32> = if g3_on {
+            n_comp_after
+                .iter()
+                .map(|&v| (if ratio == 0 { 0 } else if g3_sparse { v.min(INDEXER_TOP_K) } else { v }) as i32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let g3 = cfg!(feature = "v41")
+            && g3_on
+            && !ms_graphs()
+            && !verify_decode_attn()
+            && attn_dec_score_for(b)
+            && attn_dec_fused()
+            && !*lane_env::ATTN_FUSED
+            && !super::batch_scratch::use_f32_scores()
+            && dec_fuse(b)
+            && std::env::var("Q8_GROUPED_VARIANT")
+                .unwrap_or_else(|_| if prefill_f32_matvec_qb_wo(b) { "dp4a".into() } else { "f16x".into() })
+                == "dp4a"
+            && N_HEAD == 64
+            && N_HEAD_DIM == 512
+            && N_ROT == 64
+            && dec_skip_dead()
+            && !super::engine::subtensor_dump_armed(layer as usize)
+            && (ratio > 0 || (swa_via_mixed() && n_raw_after.iter().any(|&v| v > 0)))
+            && (!g3_sparse
+                || matches!(ls.compressor.as_ref().map(|c| &c.comp_kv), Some(CompKvStore::F16(_))))
+            && crate::attn_dec_g3::AttnDecG3::rows_ok(&n_raw_per_host, &g3_n_comp);
         // `V41_ATTN_META_FILL`: the per-row metadata as ONE kernel-argument
         // launch, with n_comp_per already in its FINAL form (min(n, TOP_K) when
         // the indexer fires or the S2 selection is reused -- the dense values the
@@ -7472,7 +8578,19 @@ impl HeterogeneousEngine {
         // the gather / score / smwsum) and the indexer's n_index_comp_per_b
         // included. The device bytes every kernel reads are the same.
         let meta_fill = attn_meta_fill() && (b as usize) <= crate::attn_meta::ATTN_META_MAX_ROWS;
-        if meta_fill {
+        if g3 {
+            // G3 reads n_raw / raw_off / n_comp from its arguments; only the indexer's
+            // n_index_comp_per_b is still needed on device (index-source layers). Without
+            // `meta_fill` the indexer block below copies it itself.
+            if meta_fill && need_mask {
+                use crate::attn_meta::MetaDst;
+                let n_idx: Vec<i32> = n_comp_after.iter().map(|&v| v as i32).collect();
+                de.attn_meta.launch(
+                    &de.compute,
+                    [None, None, None, Some(MetaDst::new(&mut sd.n_index_comp_per_b, &n_idx)?)],
+                )?;
+            }
+        } else if meta_fill {
             use crate::attn_meta::MetaDst;
             let sparse = need_mask || s2_reuse;
             let n_comp_final: Vec<i32> = n_comp_after
@@ -7524,7 +8642,28 @@ impl HeterogeneousEngine {
                     && attn_dec_fused()
                     && n_total_max <= crate::attention_dec::ATTN_DEC_FUSED_MAX_KEYS
                     && !verify_decode_attn();
-                if dec_fused {
+                if g3 && !dec_fused {
+                    // G3 skipped the meta fill: the chain cannot run with stale metadata
+                    return Err(eyre!("L{layer}: V41_ATTN_G3 chosen but the dec_fused attention is not applicable"));
+                }
+                if dec_fused && g3 {
+                    let pos_v = bd.pos_per_b.slice_view(0, b as usize);
+                    launch_attn_g3(
+                        de,
+                        &mut sd.g3_heads_xq,
+                        &mut sd.g3_heads_xscale,
+                        &sd.g3_zero_row,
+                        &dlw.attn_sinks,
+                        &sd.q_normed,
+                        &ls.kv_cache,
+                        crate::attn_dec_g3::G3Comp::None,
+                        &n_raw_per_host,
+                        &n_raw_offset_per_host,
+                        &g3_n_comp,
+                        &pos_v,
+                        &dlw.rope_params,
+                    )?;
+                } else if dec_fused {
                     let _t = de.events.stage("k.attn.dec_fused", &de.compute)?;
                     de.attn_dec.launch_fused_f16s_rows(
                         &de.compute,
@@ -7850,6 +8989,72 @@ impl HeterogeneousEngine {
                         b * N_INDEXER_HEAD,
                     )?;
                 }
+                // Score -> candidates -> top-k, in ROW BLOCKS at a PER-LAUNCH row pitch (2026-10-15).
+                //
+                // The scores' row pitch was ATTN_MIXED_MAX_KEYS (the --ctx cap) for every launch, which cost three
+                // ways: `sd.indexer_scores` had to be `rows x cap` f32 (1.5 GB of the prefill loan set at 1024 lane rows
+                // and --ctx 368640, +4 KB per token of cap); every score kernel stamps -inf over [n_comp, pitch) of
+                // every row (~0.76 GB of stores per 512-row unit per index layer, whatever the context); and the gemm
+                // splits its grid over the PITCH, so below ~93K keys one split of 64 WGs did all the work. The pitch
+                // is now the widest row of this launch rounded up to the gemm's 64-row K tile (`indexer_scores_stride`),
+                // and when `b x pitch` exceeds the buffer the rows go in blocks that fit (each block's scores start at
+                // row 0 of the buffer). Rows are independent through all three kernels, so the selection is the same
+                // bit for bit; at ordinary depths there is one block, as before.
+                let idx_stride = indexer_scores_stride(n_idx_max);
+                // Candidate block scores (layer 20's build only) at THIS launch's block count; the lane's keep bits
+                // are at the cap's constant word pitch (`candidate_bit_words`), shared by the build and the masks.
+                let cand_build = super::forward_layer::candidate_pool_enabled() && layer == crate::config::CANDIDATE_SOURCE_LAYER;
+                let nb_stride = crate::candidate_blocks::CandidateBlocks::n_blocks(idx_stride);
+                let nw_stride = super::batch_scratch::candidate_bit_words();
+                let block_rows = indexer_block_rows(b as usize, &[
+                    (sd.indexer_scores.len(), idx_stride as usize),
+                    (sd.indexer_topk_scratch.len(), indexer_topk_scratch_per_row(n_idx_max)),
+                    (sd.cand_block_score.len(), if cand_build { nb_stride as usize } else { 0 }),
+                ])
+                .map_err(|e| eyre!("L{layer}: {e}"))?
+                .min(super::batch_scratch::idx_block_rows_max());
+                if block_rows < b as usize {
+                    // Proof the multi-block path ran (review r2 G2: a gate must see it, not infer it): the first 16 per
+                    // process, then every 4096th.
+                    static SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let k = SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k < 16 || k % 4096 == 0 {
+                        eprintln!("indexer row blocks: L{layer} b={b} block={block_rows} pitch={idx_stride} n_idx_max={n_idx_max} (split #{})", k + 1);
+                    }
+                }
+                if super::forward_layer::candidate_pool_enabled() {
+                    let rows_n = &n_comp_after[..b as usize];
+                    if cand_build {
+                        bd.candidate_built_n.clear();
+                        bd.candidate_built_n.extend_from_slice(rows_n);
+                    } else if layer > crate::config::CANDIDATE_SOURCE_LAYER {
+                        // The keep bits cover each row's blocks at the layer-20 build; a mask row reaching past them
+                        // would silently drop blocks. Cheap host assert on counts already here (review r1 S2).
+                        let built = &bd.candidate_built_n;
+                        if built.len() < rows_n.len() {
+                            return Err(eyre!("L{layer}: candidate mask over {} rows, but this lane's layer-20 build covered {}", rows_n.len(), built.len()));
+                        }
+                        if let Some(i) = (0..rows_n.len()).find(|&i| rows_n[i] > built[i]) {
+                            return Err(eyre!("L{layer}: candidate mask row {i} reaches {} keys, past its layer-20 build ({})", rows_n[i], built[i]));
+                        }
+                    }
+                }
+                let score_gemm = std::env::var("INDEXER_SCORE_VARIANT").map(|v| v == "gemm").unwrap_or(true);
+                if score_gemm && arena.is_none() {
+                    // f16 Q for the gemm, all rows at once (the blocks take row views of it). Arena rows (decode)
+                    // score with the mw kernel straight from f32 Q, so they skip the cast, as before.
+                    de.q8k.launch_cast_f16(&de.compute, &mut sd.indexer_q16, &sd.indexer_q,
+                        b * N_INDEXER_HEAD * N_INDEXER_HEAD_DIM)?;
+                }
+                let q_row = (N_INDEXER_HEAD * N_INDEXER_HEAD_DIM) as usize;
+                let mut r0 = 0usize;
+                while r0 < b as usize {
+                    let n = block_rows.min(b as usize - r0);
+                    let nb = n as u32;
+                    let n_per = sd.n_index_comp_per_b.slice_view(r0, n);
+                    let q_v = sd.indexer_q.slice_view(r0 * q_row, n * q_row);
+                    let q16_v = sd.indexer_q16.slice_view(r0 * q_row, n * q_row);
+                    let hw_v = sd.indexer_head_weights.slice_view(r0 * N_INDEXER_HEAD as usize, n * N_INDEXER_HEAD as usize);
                 {
                     let _t = de.events.stage("k.indexer.score_wmma", &de.compute)?;
                     // Default mw since M52 (2026-06-09): multi-wave Q-staging
@@ -7865,7 +9070,6 @@ impl HeterogeneousEngine {
                     // 68% of matrix peak vs 15% for mw; bit-exact). mw / sw
                     // stay selectable via INDEXER_SCORE_VARIANT.
                     // Read per call (not LazyLock) so in-process A/B sweeps can flip it.
-                    let score_gemm = std::env::var("INDEXER_SCORE_VARIANT").map(|v| v == "gemm").unwrap_or(true);
                     let v41_rows = v41_idx_keys;
                     let ics_e2m1 = ics_opt.and_then(|i| match &i.comp_kv {
                         CompKvStore::E2m1(r) => Some(r),
@@ -7880,44 +9084,43 @@ impl HeterogeneousEngine {
                             if v41_rows.is_none() {
                                 return Err(eyre!("L{layer}: arena rows need the V4.1 index-K store"));
                             }
+                            let kb_v = arena_keys_base.map(|k| k.slice_view(r0, n));
                             wmma.launch_batched_mw_e2m1_rows(
                                 &de.compute,
                                 &mut sd.indexer_scores,
-                                &sd.indexer_q,
-                                &sd.indexer_head_weights,
+                                &q_v,
+                                &hw_v,
                                 rows,
-                                &sd.n_index_comp_per_b,
+                                &n_per,
                                 n_idx_max,
-                                ATTN_MIXED_MAX_KEYS,
-                                b,
-                                arena_keys_base,
+                                idx_stride,
+                                nb,
+                                kb_v.as_ref(),
                             )?;
                         } else if score_gemm {
-                            de.q8k.launch_cast_f16(&de.compute, &mut sd.indexer_q16, &sd.indexer_q,
-                                b * N_INDEXER_HEAD * N_INDEXER_HEAD_DIM)?;
                             wmma.launch_batched_gemm_e2m1(
                                 &de.compute,
                                 &mut sd.indexer_scores,
-                                &sd.indexer_q16,
-                                &sd.indexer_head_weights,
+                                &q16_v,
+                                &hw_v,
                                 rows,
-                                &sd.n_index_comp_per_b,
+                                &n_per,
                                 n_idx_max,
-                                ATTN_MIXED_MAX_KEYS,
-                                b,
+                                idx_stride,
+                                nb,
                                 0,
                             )?;
                         } else if *SCORE_MW {
                             wmma.launch_batched_mw_e2m1(
                                 &de.compute,
                                 &mut sd.indexer_scores,
-                                &sd.indexer_q,
-                                &sd.indexer_head_weights,
+                                &q_v,
+                                &hw_v,
                                 rows,
-                                &sd.n_index_comp_per_b,
+                                &n_per,
                                 n_idx_max,
-                                ATTN_MIXED_MAX_KEYS,
-                                b,
+                                idx_stride,
+                                nb,
                             )?;
                         } else {
                             return Err(eyre!(
@@ -7928,49 +9131,47 @@ impl HeterogeneousEngine {
                     } else if arena.is_some() {
                         return Err(eyre!("L{layer}: arena rows need the packed V4.1 index-K store"));
                     } else if score_gemm {
-                        de.q8k.launch_cast_f16(&de.compute, &mut sd.indexer_q16, &sd.indexer_q,
-                            b * N_INDEXER_HEAD * N_INDEXER_HEAD_DIM)?;
                         wmma.launch_batched_gemm(
                             &de.compute,
                             &mut sd.indexer_scores,
-                            &sd.indexer_q16,
-                            &sd.indexer_head_weights,
+                            &q16_v,
+                            &hw_v,
                             ics_opt.expect("f16 indexer key path requires indexer_compressor").comp_kv
                                 .f16()
                                 .ok_or_else(|| eyre!("L{layer}: indexer compressor store must be f16"))?,
-                            &sd.n_index_comp_per_b,
+                            &n_per,
                             n_idx_max,
-                            ATTN_MIXED_MAX_KEYS,
-                            b,
+                            idx_stride,
+                            nb,
                             0,
                         )?;
                     } else if *SCORE_MW {
                         wmma.launch_batched_mw(
                             &de.compute,
                             &mut sd.indexer_scores,
-                            &sd.indexer_q,
-                            &sd.indexer_head_weights,
+                            &q_v,
+                            &hw_v,
                             ics_opt.expect("f16 indexer key path requires indexer_compressor").comp_kv
                                 .f16()
                                 .ok_or_else(|| eyre!("L{layer}: indexer compressor store must be f16"))?,
-                            &sd.n_index_comp_per_b,
+                            &n_per,
                             n_idx_max,
-                            ATTN_MIXED_MAX_KEYS,
-                            b,
+                            idx_stride,
+                            nb,
                         )?;
                     } else {
                         wmma.launch_batched(
                             &de.compute,
                             &mut sd.indexer_scores,
-                            &sd.indexer_q,
-                            &sd.indexer_head_weights,
+                            &q_v,
+                            &hw_v,
                             ics_opt.expect("f16 indexer key path requires indexer_compressor").comp_kv
                                 .f16()
                                 .ok_or_else(|| eyre!("L{layer}: indexer compressor store must be f16"))?,
-                            &sd.n_index_comp_per_b,
+                            &n_per,
                             n_idx_max,
-                            ATTN_MIXED_MAX_KEYS,
-                            b,
+                            idx_stride,
+                            nb,
                         )?;
                     }
                 }
@@ -7979,34 +9180,38 @@ impl HeterogeneousEngine {
                 // inside them. Wiring decode alone would make prefill and decode
                 // pick different positions on those four layers, which is the
                 // prefill/decode divergence class this engine has been bitten by.
+                // The cut carries from layer 20 to 24-36 as the LANE's keep bits (`bd.candidate_bits`, rows at the
+                // constant `nw_stride`), so each block takes its rows' view of them; the block scores are a transient
+                // of the build in the shared set (block-local, at this launch's `nb_stride`).
                 if super::forward_layer::candidate_pool_enabled() {
                     let _t = de.events.stage("k.indexer.candidates", &de.compute)?;
-                    let nb_stride = crate::candidate_blocks::CandidateBlocks::n_blocks(
-                        ATTN_MIXED_MAX_KEYS,
-                    );
-                    if layer == crate::config::CANDIDATE_SOURCE_LAYER {
-                        de.candidate_blocks.launch_build(
+                    if cand_build {
+                        let mut th_v = bd.candidate_threshold.slice_view_mut(r0, n);
+                        let mut bits_v = bd.candidate_bits.slice_view_mut(r0 * nw_stride, n * nw_stride);
+                        de.candidate_blocks.launch_build_bits(
                             &de.compute,
                             &sd.indexer_scores,
-                            &mut bd.candidate_block_score,
-                            &mut bd.candidate_threshold,
-                            sd.n_index_comp_per_b.raw(),
-                            ATTN_MIXED_MAX_KEYS,
+                            &mut sd.cand_block_score,
+                            &mut th_v,
+                            &mut bits_v,
+                            n_per.raw(),
+                            idx_stride,
                             nb_stride,
+                            nw_stride as u32,
                             n_idx_max,
-                            b,
+                            nb,
                         )?;
                     } else if layer > crate::config::CANDIDATE_SOURCE_LAYER {
-                        de.candidate_blocks.launch_mask(
+                        let bits_v = bd.candidate_bits.slice_view(r0 * nw_stride, n * nw_stride);
+                        de.candidate_blocks.launch_mask_bits(
                             &de.compute,
                             &mut sd.indexer_scores,
-                            &bd.candidate_block_score,
-                            &bd.candidate_threshold,
-                            sd.n_index_comp_per_b.raw(),
-                            ATTN_MIXED_MAX_KEYS,
-                            nb_stride,
+                            &bits_v,
+                            n_per.raw(),
+                            idx_stride,
+                            nw_stride as u32,
                             n_idx_max,
-                            b,
+                            nb,
                         )?;
                     }
                 }
@@ -8014,30 +9219,34 @@ impl HeterogeneousEngine {
                     let _t = de.events.stage("k.indexer.topk_bitonic", &de.compute)?;
                     // INDEXER_TOPK_SELECT=0 disables the threshold fast path.
                     let topk_select = std::env::var("INDEXER_TOPK_SELECT").map(|v| v != "0").unwrap_or(true);
+                    let tk = INDEXER_TOP_K as usize;
+                    // S2: the selection goes into the LANE's scratch so it survives
+                    // to the reuse layers below. `sd` is shared and would alias with
+                    // the other lane at the same layer.
+                    let mut sel_v = bd.indexer_sel_saved.slice_view_mut(r0 * tk, n * tk);
                     de.indexer_topk_bitonic.launch_batched(
                         &de.compute,
-                        // S2: write the selection into the LANE's scratch so it survives
-                        // to the reuse layers below. `sd` is shared and would alias with
-                        // the other lane at the same layer.
-                        &mut bd.indexer_sel_saved,
+                        &mut sel_v,
                         None, // no CSA bitmap consumer in batched prefill
                         &mut sd.indexer_topk_scratch,
                         &sd.indexer_scores,
-                        &sd.n_index_comp_per_b,
+                        &n_per,
                         n_idx_max,
-                        ATTN_MIXED_MAX_KEYS,
+                        idx_stride,
                         n_words_per_b as u32,
                         INDEXER_TOP_K,
-                        b,
+                        nb,
                         if topk_select { Some(&mut sd.indexer_topk_done) } else { None },
                     )?;
+                }
+                    r0 += n;
                 }
                 // Gather selected rows from the MAIN compressor's comp_kv
                 // (head_dim=512) into a dense per-batch buffer. Attention
                 // then reads only top-K rows per token instead of doing
                 // dense reads with a -INF mask — 15× DRAM/WMMA savings on
                 // both score and smwsum at depth 32K.
-                {
+                if !g3 {
                     let _t = de.events.stage("k.indexer.gather", &de.compute)?;
                     let cs_ref = ls
                         .compressor
@@ -8075,7 +9284,7 @@ impl HeterogeneousEngine {
                 // Re-upload sparse n_comp_per (= min(actual, INDEXER_TOP_K))
                 // so score+smwsum iterate only over the gathered top-K rows.
                 // (`meta_fill` wrote these values up front.)
-                if !meta_fill {
+                if !meta_fill && !g3 {
                     let sparse_n_comp_host: Vec<i32> = n_comp_after
                         .iter()
                         .map(|&v| v.min(INDEXER_TOP_K) as i32)
@@ -8109,7 +9318,7 @@ impl HeterogeneousEngine {
                             "S2 shared selection ACTIVE (reuse layer skipped score+topk)");
                     });
                 }
-                if !meta_fill {
+                if !meta_fill && !g3 {
                     let sparse_n_comp_host: Vec<i32> = n_comp_after
                         .iter()
                         .map(|&v| v.min(INDEXER_TOP_K) as i32)
@@ -8118,7 +9327,7 @@ impl HeterogeneousEngine {
                     ncp_v.copy_from_host_async(&sparse_n_comp_host, &de.compute)?;
                 }
                 let cs_ref = ls.compressor.as_ref().expect("s2_reuse implies a compressor");
-                match &cs_ref.comp_kv {
+                if !g3 { match &cs_ref.comp_kv {
                     CompKvStore::F16(buf) => de.indexer_gather.launch_batched_rows(
                         &de.compute,
                         &mut sd.attn_active_comp_kv,
@@ -8130,7 +9339,7 @@ impl HeterogeneousEngine {
                         arena_comp_base,
                     )?,
                     _ => return Err(eyre!("L{layer}: S2 reuse needs an f16 main store")),
-                }
+                } }
                 _t_ix.end()?;
                 true
             } else {
@@ -8189,7 +9398,51 @@ impl HeterogeneousEngine {
                 && attn_dec_fused()
                 && eff_n_total_max <= crate::attention_dec::ATTN_DEC_FUSED_MAX_KEYS
                 && !verify_decode_attn();
-            if dec_fused {
+            if g3 && !dec_fused {
+                // G3 skipped the meta fill and the gather: the chain cannot run without them
+                return Err(eyre!("L{layer}: V41_ATTN_G3 chosen but the dec_fused attention is not applicable"));
+            }
+            if dec_fused && g3 {
+                // The chain's comp rows: the selection's rows of the main store (what the gather
+                // copies; the gather was skipped), or the dense store at the row's base.
+                let comp = if indexer_fired {
+                    let store = match ls.compressor.as_ref().map(|c| &c.comp_kv) {
+                        Some(CompKvStore::F16(buf)) => buf,
+                        _ => return Err(eyre!("L{layer}: V41_ATTN_G3 needs an f16 main store")),
+                    };
+                    crate::attn_dec_g3::G3Comp::Selected {
+                        store,
+                        sel: &bd.indexer_sel_saved,
+                        sel_stride: INDEXER_TOP_K,
+                        base: arena_comp_base,
+                    }
+                } else {
+                    match eff_comp_kv_buf {
+                        Some(store) => crate::attn_dec_g3::G3Comp::Dense {
+                            store,
+                            base: attn_comp_base,
+                            batch_stride: eff_comp_kv_batch_stride,
+                        },
+                        None => crate::attn_dec_g3::G3Comp::None,
+                    }
+                };
+                let pos_v = bd.pos_per_b.slice_view(0, b as usize);
+                launch_attn_g3(
+                    de,
+                    &mut sd.g3_heads_xq,
+                    &mut sd.g3_heads_xscale,
+                    &sd.g3_zero_row,
+                    &dlw.attn_sinks,
+                    &sd.q_normed,
+                    &ls.kv_cache,
+                    comp,
+                    &n_raw_per_host,
+                    &n_raw_offset_per_host,
+                    &g3_n_comp,
+                    &pos_v,
+                    &dlw.rope_params,
+                )?;
+            } else if dec_fused {
                 let _t = de.events.stage("k.attn.dec_fused", &de.compute)?;
                 de.attn_dec.launch_fused_f16s_rows(
                     &de.compute,
@@ -8517,7 +9770,9 @@ impl HeterogeneousEngine {
         // Stage 6: Output projection (rope_inv per b, then BATCHED q8)
         // ========================================================
         let _t_out = de.events.stage("dgpu.output_proj", &de.compute)?;
-        let cap = self.stage_cap_ctx(de, "g.output_proj", layer as usize, b, lane_ptr, cap_ok, ctx)?;
+        // `V41_ATTN_G3` already wrote the quantized heads (R1 `g3_heads_*`): this stage must run
+        // direct (a replayed graph would re-run rope_inv_quant and read the R2 `heads_xq`).
+        let cap = self.stage_cap_ctx(de, "g.output_proj", layer as usize, b, lane_ptr, cap_ok && !g3, ctx)?;
         if !cap.skip {
         // SLACK PROBE site `verify_dgpu`: one stall per layer on the dGPU
         // chain. 40 layers x 2 lanes, so the injected total is 80x the tick
@@ -8532,7 +9787,9 @@ impl HeterogeneousEngine {
             .unwrap_or_else(|_| if prefill_f32_matvec_qb_wo(b) { "dp4a".into() } else { "f16x".into() });
         let heads_rope_quant_fused = cfg!(feature = "v41") && dec_fuse(b) && grp_variant != "f16x"
             && N_HEAD == 64 && N_HEAD_DIM == 512 && N_ROT == 64;
-        if heads_rope_quant_fused {
+        if heads_rope_quant_fused && g3 {
+            // done by the attention block's epilogue (`V41_ATTN_G3`)
+        } else if heads_rope_quant_fused {
             let _t = de.events.stage("k.output_proj.rope_inv_quant", &de.compute)?;
             let pos_v = bd.pos_per_b.slice_view(0, b as usize);
             match cap.src.ind() {
@@ -8623,6 +9880,12 @@ impl HeterogeneousEngine {
                     Some(ind) => de.q8_grouped.matvec_grouped_batched_ind(
                         &de.compute, ind.with(1, slot::WO_A), &mut sd.low, &dlw.attn_output_a.buffer,
                         &sd.heads_xq, &sd.heads_xscale,
+                        GROUP_DIM, RANK, N_GROUPS, b,
+                    )?,
+                    // `V41_ATTN_G3`: the attention block quantized heads into the R1 views
+                    None if g3 => de.q8_grouped.matvec_grouped_batched(
+                        &de.compute, &mut sd.low, &dlw.attn_output_a.buffer,
+                        &sd.g3_heads_xq, &sd.g3_heads_xscale,
                         GROUP_DIM, RANK, N_GROUPS, b,
                     )?,
                     None => de.q8_grouped.matvec_grouped_batched(
@@ -8719,6 +9982,57 @@ impl HeterogeneousEngine {
         // ========================================================
         // Stage 8: mhc_pre_ffn (BATCHED, same shape as Stage 1)
         // ========================================================
+        // The router's look-ahead / alternatives / image-row decisions (documented at the router
+        // below), made here so the G1 fusion decision sees them. Same values as before.
+        let mp = super::lookahead::cfg();
+        let (g_next, g_next2) = super::lookahead::look_gates(mp.mode, lookahead_prefetch(), lookahead_depth());
+        let look_next: Option<&DgpuLayerWeights> = match &rows {
+            RowLayout::Arena { next_router, .. } if g_next => next_router.filter(|nl| !nl.is_hash_router),
+            _ => None,
+        };
+        let look_next2: Option<&DgpuLayerWeights> = match &rows {
+            RowLayout::Arena { next_router2, .. } if g_next2 => next_router2.filter(|nl| !nl.is_hash_router),
+            _ => None,
+        };
+        let n_alt_layer: u32 = if !dlw.is_hash_router
+            && ((matches!(rows, RowLayout::Arena { .. }) && super::b2_mirror::mode() != 3)
+                || super::expert_pager::pick_trace_on())
+        {
+            router_alts()
+        } else {
+            0
+        };
+        let image_runs = image_spans::image_runs(tokens);
+        // dGPU fusion group G1 (`V41_DGPU_G1_FUSED`, default off): the whole router block below --
+        // the pre-ffn collapse, router + k1 look-ahead matvecs, the prior's upload, both top-ks,
+        // box 2's Q8_K rows, the readback pack and the M62 counts -- as ONE `G1RouterBlock` launch,
+        // bit-identical (tests/g1_router_block_bitexact.rs). Only for the shape it reproduces: the
+        // direct (uncaptured) mHC-fast collapse with the mixes late, the fp32 router, no hash
+        // router, no alternatives, no k2 look-ahead, no image rows, no fidelity pin / dump / stats.
+        let g1_on = crate::knobs::DGPU_G1_FUSED.on()
+            && cfg!(feature = "v41")
+            && !mhc_split
+            && matches!(rows, RowLayout::Arena { .. })
+            && mhc_arena_fused()
+            && mhc_narrow_fallback_for(b)
+            && (b as usize) <= sd.mhc_counters.len()
+            && mhc_fast()
+            && mhc_ffn_late()
+            && cap_ok
+            && ced != CedMode::KvSourceOnly
+            && (ctx.is_some() || !ms_graphs())
+            && !router_wmma_for(b)
+            && !dlw.is_hash_router
+            && b >= 1
+            && b <= crate::g1_router_block::G1_MAX_B
+            && n_alt_layer == 0
+            && look_next2.is_none()
+            && image_runs.is_empty()
+            && !super::fidelity_tap::pin_on()
+            && !super::engine::subtensor_dump_armed(layer as usize)
+            && stats.is_none()
+            && N_EXPERT == crate::g1_router_block::G1_N_EXPERT
+            && (cs_n_used as u32) <= crate::g1_router_block::G1_MAX_USED;
         let _t_mhc_pre_ffn = de.events.stage("dgpu.mhc_pre_ffn", &de.compute)?;
         // `mhc_ffn_late`: set when the fused pre-ffn mixes are queued after the router.
         let mut ffn_mix_late = false;
@@ -8769,7 +10083,9 @@ impl HeterogeneousEngine {
         // `V41_MHC_FAST`: collapse + rms_w as one launch (the mixes follow the
         // router under `mhc_ffn_late`), or the whole sub-block inline.
         let fast_ffn = fused_ffn && mhc_fast() && cfg!(feature = "v41");
-        if fast_ffn {
+        if fast_ffn && g1_on {
+            // G1: the collapse is the fused kernel's first role (launched at the router below).
+        } else if fast_ffn {
             let _t = de.events.stage("k.mhc_pre_ffn.fast", &de.compute)?;
             let mix = if ffn_mix_late {
                 None
@@ -8924,17 +10240,10 @@ impl HeterogeneousEngine {
         // the readback pack below and its reader decide the `look` segments
         // from the same copy (a live knob flipping between them would leave
         // the pack and its reader disagreeing).
-        let mp = super::lookahead::cfg();
-        let (g_next, g_next2) = super::lookahead::look_gates(mp.mode, lookahead_prefetch(), lookahead_depth());
-        let look_next: Option<&DgpuLayerWeights> = match &rows {
-            RowLayout::Arena { next_router, .. } if g_next => next_router.filter(|nl| !nl.is_hash_router),
-            _ => None,
-        };
-        let look_next2: Option<&DgpuLayerWeights> = match &rows {
-            RowLayout::Arena { next_router2, .. } if g_next2 => next_router2.filter(|nl| !nl.is_hash_router),
-            _ => None,
-        };
-        let _t_router = de.events.stage("dgpu.router", &de.compute)?;
+        // (`mp`, `look_next`, `look_next2`: decided above stage 8.)
+        // Under G1 the router block's work is the one fused launch below, timed there as
+        // `dgpu.router` (so `ms.stage` / dgpu_busy keep it); no empty `dgpu.router` span here.
+        let _t_router = if g1_on { None } else { Some(de.events.stage("dgpu.router", &de.compute)?) };
         // dGPU bundle slice 3 (`V41_DGPU_ROUTER_X2`): the look-ahead's matvec rode this layer's router
         // launch (into `sd.router_logits2`); the look-ahead site below then only runs its top-k.
         let mut look_fused = false;
@@ -8944,7 +10253,7 @@ impl HeterogeneousEngine {
         if r1_router {
             self.stage_b.count("g.router_matvec", super::arena_ctx::C_DIRECT);
         }
-        if !cap.skip {
+        if !cap.skip && !g1_on {
         {
             // Gate projection.
             //
@@ -9026,15 +10335,7 @@ impl HeterogeneousEngine {
         // Router alternatives (`V41_ROUTER_ALTS`) only where they are used: decode
         // rows (box-2 miss substitution) or when the pick trace records them.
         // Prefill chunks otherwise skip the extra argmax passes and readbacks.
-        let n_alt_layer: u32 = if !dlw.is_hash_router
-            && ((matches!(rows, RowLayout::Arena { .. }) && super::b2_mirror::mode() != 3)
-                || super::expert_pager::pick_trace_on())
-        {
-            router_alts()
-        } else {
-            0
-        };
-        let image_runs = image_spans::image_runs(tokens);
+        // (`n_alt_layer`, `image_runs`: decided above stage 8.)
         let sub3 = super::b2_mirror::mode() == 3
             && image_runs.is_empty()
             && cache_prior_active(
@@ -9079,7 +10380,11 @@ impl HeterogeneousEngine {
                                 } else {
                                     home2
                                 };
-                                let held = if on2 {
+                                // A replicated id is held if either box holds it (design 3.1:
+                                // the leg choice serves it from a holder).
+                                let held = if super::expert_pager::hot_set::rep(layer, e as u32) {
+                                    pg.is_resident(layer, e as u32) || super::b2_mirror::resident(layer, e as u32) == Some(true)
+                                } else if on2 {
                                     super::b2_mirror::resident(layer, e as u32) == Some(true)
                                 } else {
                                     pg.is_resident(layer, e as u32)
@@ -9087,11 +10392,14 @@ impl HeterogeneousEngine {
                                 *d = if held { boost } else { 0.0 };
                             }
                         }
-                        bd.d_prior.copy_from_host_async(&bd.prior_pin.as_slice()[slot..slot + ne], &de.compute)?;
+                        if !g1_on {
+                            bd.d_prior.copy_from_host_async(&bd.prior_pin.as_slice()[slot..slot + ne], &de.compute)?;
+                        }
                         prior_on = true;
                     }
                 }
             }
+            if !g1_on {
             de.router_topk.launch_batched_ex(
                 &de.compute,
                 &mut bd.d_selected,
@@ -9117,6 +10425,7 @@ impl HeterogeneousEngine {
                     range_out: if sub3 { Some(&mut bd.d_range) } else { None },
                 },
             )?;
+            }
             // KNOWN_BUGS #0b: layer 0's MoE half is where verify diverges from
             // decode while attention is clean. Expert SELECTION is the first
             // thing to rule in or out -- different experts fully explain the
@@ -9244,7 +10553,7 @@ impl HeterogeneousEngine {
         } else {
             None
         };
-        if let Some(nl) = look_next {
+        if let Some(nl) = look_next.filter(|_| !g1_on) {
             let _t = de.events.stage("k.router.lookahead", &de.compute)?;
             if !look_fused {
                 de.f16.matvec_batched_router(&de.compute, &mut sd.router_logits, &nl.ffn_gate_inp.buffer, &bd.ffn_input_norm, N_EXPERT, N_EMBD, b)?;
@@ -9274,7 +10583,7 @@ impl HeterogeneousEngine {
         // by the time the other lane's chain has been launched) instead of
         // draining the whole compute stream, and the peer push in
         // `pre_moe_prep` waits on the same event.
-        if remote_split_on {
+        if remote_split_on && !g1_on {
             if let Some(xq_dev) = bd.remote_xq_lane.as_mut() {
                 self.set_current_cached(self.dgpu.device)?;
                 de.q8k.launch(
@@ -9307,7 +10616,7 @@ impl HeterogeneousEngine {
         let rb = if rb_pack_on() && b <= rb_pack_max_rows() && pager.is_some() && super::expert_pager::pager_union_prefill() {
             use crate::readback_pack::{PackPlan, PackSeg};
             self.set_current_cached(self.dgpu.device)?;
-            let _t = de.events.stage("dgpu.rb_pack", &de.compute)?;
+            let _t = if g1_on { None } else { Some(de.events.stage("dgpu.rb_pack", &de.compute)?) };
             let (nb, n_sel, na) = (b as usize, (b as usize) * cs_n_used, n_alt_layer as usize);
             let mut plan = PackPlan::default();
             let mut l = RbLayout { packed: true, ..Default::default() };
@@ -9341,11 +10650,21 @@ impl HeterogeneousEngine {
                     l.xq = Some(plan.push(PackSeg::bytes(xq_dev, xq_bytes)?));
                 }
             }
-            de.rb_pack.launch(&de.compute, &mut bd.rb_pack, plan.segs())?;
+            if !g1_on {
+                de.rb_pack.launch(&de.compute, &mut bd.rb_pack, plan.segs())?;
+            }
             l
         } else {
             RbLayout::default()
         };
+        if g1_on {
+            self.set_current_cached(self.dgpu.device)?;
+            // The fused block (collapse + router + top-ks + Q8_K + pack + M62) is attributed to
+            // `dgpu.router`, the parent stage the profile and dgpu_busy count (G1 verdict finding).
+            let _t_g1 = de.events.stage("dgpu.router", &de.compute)?;
+            let _t = de.events.stage("k.router.g1", &de.compute)?;
+            self.launch_g1(de, bd, sd, dlw, look_next, &rb, prior_on, sub3, remote_split_on, layer as u32, b, cs_n_used as u32)?;
+        }
         sev.selected_ready.record(&de.compute)?;
 
         // M62: accumulate the chunk's picks into the prefill stats bank
@@ -9353,7 +10672,11 @@ impl HeterogeneousEngine {
         // The router's own picks: under a live cache-prior `d_selected` holds the
         // prior's choice and `d_orig_sel` the plain one.
         let plain_sel = if prior_on && !super::b2_mirror::dry() { &bd.d_orig_sel } else { &bd.d_selected };
-        self.record_sel_stats(true, plain_sel, layer as u32, b)?;
+        if g1_on {
+            self.note_sel_tokens(true, layer as u32, b);
+        } else {
+            self.record_sel_stats(true, plain_sel, layer as u32, b)?;
+        }
 
         // Stats collection (optional). Copies d_selected to host — sync,
         // fences the device. Don't enable in production prefill.
@@ -9370,7 +10693,36 @@ impl HeterogeneousEngine {
         // remote submit under `V41_PREFILL_PRESUBMIT=1` so its dGPU work lands
         // inside the box-2 RPC window. See `issue_shared_expert_prefill`.
         let defer_shared = prefill_presubmit() && remote_split_active();
-        if !defer_shared {
+        // Fusion group G4 (`V41_DGPU_G4_SHARED`, live): the shared expert's input quantize + the late
+        // FFN mixes in one launch (`G4Shared::launch_qmix`) ahead of its GEMVs, on the direct decode
+        // shape it reproduces; the late mixes then ran. Under `stage_b` with graphs OFF (production)
+        // `ctx` is Some but unused: `g.shared_expert`'s `stage_cap_ctx` runs it Direct (no `ensure`,
+        // no `_ind` launch) and the late mixes run direct (R1) -- the exact kernels G4 reproduces;
+        // neither writes nor reads the context slot. Graphs ON keeps the stage graphs (G4 excluded).
+        let g4_on = !defer_shared
+            && ffn_mix_late
+            && (ctx.is_none() || !ms_graphs())
+            && mhc_fast()
+            && crate::knobs::DGPU_G4_SHARED.on()
+            && g4_shape_ok(dlw, b)
+            && !super::engine::subtensor_dump_armed(layer as usize);
+        // `V41_DGPU_SX_DEFER` (ready-first only: `bd.sx_defer`): leave the same call for the driver
+        // to dispatch later on this stream (`sx_flush`). What runs between here and the flush --
+        // this lane's route / prep / launch / probe, other lanes' Posts and chains -- never writes
+        // what it reads (this lane's `ffn_input_norm`, G4 also `after_attn_hc` / `split` /
+        // `hc_pre_carry`: all per-lane, next written by this lane's next chain or its Post) and never
+        // reads what it writes (`ffn_shared`, G4's `split` / `hc_pre_carry`: first read by this
+        // lane's combine and next collapse, after the flush; its `sd` temporaries are written before
+        // they are read inside the dispatch). See `sx_defer_here`.
+        // ONE read of the live `V41_MS_GRAPHS`: decides and is recorded (never re-read).
+        let graphs_now = ms_graphs();
+        let sx_defer = !defer_shared && bd.sx_defer && sx_defer_here(layer as usize, graphs_now);
+        if sx_defer {
+            bd.sx_pending = Some(SxPending { layer, b, kind: if g4_on { SxKind::G4 } else { SxKind::Chain }, dump_pos, cap_ok, graphs_at_defer: graphs_now });
+            SX_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if g4_on {
+            self.issue_g4(sd, bd, dlw, b)?;
+        } else if !defer_shared {
             self.issue_shared_expert_prefill(sd, bd, dlw, b, layer as usize, dump_pos, cap_ok, false)?;
         }
 
@@ -9378,7 +10730,7 @@ impl HeterogeneousEngine {
         // is first read by the FFN combine's hc_post, the carry by the next
         // layer's collapse -- both later on this stream). Then carry := split,
         // after the stage-8 collapse read the old carry.
-        if ffn_mix_late {
+        if ffn_mix_late && !g4_on {
             let _t = de.events.stage("dgpu.mhc_mix_ffn_late", &de.compute)?;
             // 2.11 R1: one launch under `V41_MHC_FAST` -> direct under `stage_b`.
             let r1_late = ctx.is_some() && mhc_fast();
@@ -9951,6 +11303,16 @@ impl HeterogeneousEngine {
                         let gone: Vec<i32> = prow.iter().copied().filter(|e| !brow.contains(e)).collect();
                         let added: Vec<i32> = brow.iter().copied().filter(|e| !prow.contains(e)).collect();
                         slots += gone.len() as u32;
+                        // `V41_SUB_ADMIT_WEIGHT`: a displaced pick's routing weight is not read back; every
+                        // displaced pick outscores every expert the prior brought in, so the brought-in weights,
+                        // heaviest first against `gone` in rank order, bound it from below (within lambda x range).
+                        let mut added_w: Vec<f32> = Vec::new();
+                        if !gone.is_empty() && !dry && crate::knobs::SUB_ADMIT_WEIGHT.f64() > 0.0 {
+                            let ew = ew_pre.as_deref().expect("router weights are read back with the picks");
+                            assert_eq!(ew.len(), sel_host.len(), "router weights readback is not [rows, n_used]");
+                            added_w = added.iter().map(|t| ew[r * cs_n_used + brow.iter().position(|x| x == t).expect("added is from brow")]).collect();
+                            added_w.sort_by(|a, b| b.total_cmp(a));
+                        }
                         if trace_on && !gone.is_empty() {
                             // `O <layer> <b> <row> <ids>`: the router's own picks for a
                             // row the prior changed (P lines show what ran).
@@ -9971,15 +11333,16 @@ impl HeterogeneousEngine {
                             // or the admission gate says it would not outlast the
                             // next release (`b2_mirror::admit_passes`).
                             let rank_w = prow.iter().position(|&x| x == f).map_or(1, |p| (cs_n_used - p) as u32);
+                            let est_w = added_w.get(k).copied().unwrap_or(0.0);
                             if deferring && !dry && super::b2_mirror::admit_on() && box2_missing(f) && !boosted.contains(&f) {
                                 // Gated at the flush, for a kept row only.
-                                super::b2_mirror::defer_admit(defer_pos[r], layer as u32, f as u32, rank_w);
+                                super::b2_mirror::defer_admit(defer_pos[r], layer as u32, f as u32, rank_w, est_w);
                             } else if !deferring
                                 && !dry
                                 && super::b2_mirror::admit_on()
                                 && box2_missing(f)
                                 && !boosted.contains(&f)
-                                && super::b2_mirror::admit_passes(layer as u32, f as u32, rank_w)
+                                && super::b2_mirror::admit_passes(layer as u32, f as u32, rank_w, est_w)
                             {
                                 let w = ((layer as u32) << 16) | f as u32;
                                 if !admit.contains(&w) {
@@ -10067,7 +11430,7 @@ impl HeterogeneousEngine {
                             if super::b2_mirror::admit_on()
                                 && (0..N_EXPERT as i32).contains(&f)
                                 && super::expert_pager::partition_box2(layer, f as u32)
-                                && super::b2_mirror::admit_passes(layer as u32, f as u32, (cs_n_used - i % cs_n_used) as u32)
+                                && super::b2_mirror::admit_passes(layer as u32, f as u32, (cs_n_used - i % cs_n_used) as u32, ew_pre.as_ref().map_or(0.0, |w| w[i]))
                             {
                                 let w = ((layer as u32) << 16) | f as u32;
                                 if !admit.contains(&w) {
@@ -10177,6 +11540,29 @@ impl HeterogeneousEngine {
                 // HOT SPLIT 3.2: the holder fallback serves decode rows only
                 // (prefill and verify chunks keep the home rule).
                 let holder_rows = matches!(rows, RowLayout::Arena { .. });
+                c.arena_rows = holder_rows;
+                // HOT SPLIT 3.1: a replicated id of a decode row waits for the leg
+                // choice below, which needs the lane-layer's other picks. Prefill and
+                // verify chunks keep box 1 (its home), as without REP.
+                let rep_route = holder_rows
+                    && remote_split_on
+                    && super::expert_pager::t2_partition()
+                    && super::expert_pager::b1_page_misses()
+                    && super::expert_pager::hot_set::rep_any();
+                let mut rep_pend: Vec<u32> = Vec::new();
+                // COLD READS (`V41_PREFILL_COLD_B1`): prefill requests only (b >= 64; decode rows are Arena, DSpark
+                // verify blocks are smaller). A box-2-home pick the mirror says box 2 would read is set aside.
+                let cold_route = !holder_rows
+                    && (b as usize) >= 64
+                    && remote_split_on
+                    && super::expert_pager::t2_partition()
+                    && super::expert_pager::b1_page_misses()
+                    && super::prefill_split::cold_b1_on(psplit.as_ref());
+                let mut cold_pend: Vec<u32> = Vec::new();
+                let mut cold_free = 0u64;
+                // GATE ONLY (`V41_PREFILL_COLD_FORCE_LATE`): box-1-home picks with id % N == 0 take the late path.
+                let force_n = if late_pass() && sparse_resid_layer && !holder_rows { crate::knobs::PREFILL_COLD_FORCE_LATE.usize() as u32 } else { 0 };
+                let mut force_pend: Vec<u32> = Vec::new();
                 // Under a live cache-prior, rank the hot set by the ROUTER's picks,
                 // not the prior's (held experts would inflate their own rank and
                 // lock box 1's set in).
@@ -10221,6 +11607,10 @@ impl HeterogeneousEngine {
                         // can take the whole batch; the 170-slot objection that
                         // keeps `V41_REPLAY_OFFLOAD` off is a property of the CED
                         // replay's 162-wide union at B=128, not of a verify.
+                        if rep_route && super::expert_pager::hot_set::rep(layer as i32, sv as u32) {
+                            rep_pend.push(sv as u32);
+                            continue;
+                        }
                         if remote_split_on && super::expert_pager::t2_partition() {
                             // Box 2's share: always hers -- except a MOVING id of a
                             // decode row, served by whichever box holds it until its
@@ -10241,6 +11631,16 @@ impl HeterogeneousEngine {
                             } else {
                                 home2
                             };
+                            if on2 && cold_route && super::b2_mirror::lookup(layer as i32, sv as u32).is_some_and(|r| super::b2_mirror::nonres_for_miss(&r)) {
+                                if pg.is_resident(layer as i32, sv as u32) {
+                                    // Box 1 holds it: computed here, no read anywhere.
+                                    cold_free += 1;
+                                    ids.push(sv as u32);
+                                } else {
+                                    cold_pend.push(sv as u32);
+                                }
+                                continue;
+                            }
                             if on2 {
                                 extra_remote[sv as usize] = true;
                                 continue;
@@ -10254,6 +11654,10 @@ impl HeterogeneousEngine {
                             // sensible with the two-lane step, which hides the read
                             // under box 2's leg.
                             if super::expert_pager::b1_page_misses() {
+                                if force_n > 0 && (sv as u32) % force_n == 0 {
+                                    force_pend.push(sv as u32);
+                                    continue;
+                                }
                                 ids.push(sv as u32);
                                 continue;
                             }
@@ -10285,6 +11689,124 @@ impl HeterogeneousEngine {
                             continue;
                         }
                         ids.push(sv as u32);
+                    }
+                }
+                if cold_route && late_pass() && sparse_resid_layer {
+                    // LATE (`V41_PREFILL_COLD_ASYNC`, design rev 3, 2.1): a cold pick already being read late (the
+                    // registry) joins this unit's late set with no new read; of the rest, `cold_b1_take` (within the
+                    // layer's budget) are queued to box 1's background readers -- a refused one (no free stage) stays
+                    // box 2's. Late ids are in neither `ids` nor `extra_remote`: the late pass computes them.
+                    let mut late: Vec<u32> = Vec::new();
+                    let mut rest: Vec<u32> = Vec::new();
+                    for &e in &cold_pend {
+                        if pg.late_inflight(layer as i32, e) {
+                            late.push(e);
+                        } else {
+                            rest.push(e);
+                        }
+                    }
+                    let shared = late.len();
+                    let want = super::prefill_split::cold_b1_take(
+                        rest.len(),
+                        crate::knobs::PREFILL_COLD_B1_FRAC.f64(),
+                        crate::knobs::PREFILL_COLD_B1_MAX.usize(),
+                    );
+                    let k = want.min(late_budget_left(layer as usize));
+                    // Over the layer's late budget: left to box 2 (counted for the per-pass line, `LatePassStats`).
+                    LATE_BUDGET_OVER.fetch_add((want - k) as u64, std::sync::atomic::Ordering::Relaxed);
+                    let took = pg.late_read(layer as i32, &rest[..k])?;
+                    if let Some(a) = LATE_SPENT.get(layer as usize) {
+                        a.fetch_add(took.len() as u32, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    for &e in &rest {
+                        if !took.contains(&e) {
+                            extra_remote[e as usize] = true;
+                        }
+                    }
+                    super::prefill_split::note_cold(cold_free, 0, (rest.len() - took.len()) as u64);
+                    super::prefill_split::note_late(shared as u64, took.len() as u64, (k - took.len()) as u64);
+                    late.extend_from_slice(&took);
+                    c.late = late;
+                } else if cold_route {
+                    // The first `cold_b1_take` cold picks (pick order) are read and computed on box 1 (`b1_page_misses`:
+                    // `ensure` reads them with its concurrent readers), the rest stay box 2's, so both drives read.
+                    let k = super::prefill_split::cold_b1_take(
+                        cold_pend.len(),
+                        crate::knobs::PREFILL_COLD_B1_FRAC.f64(),
+                        crate::knobs::PREFILL_COLD_B1_MAX.usize(),
+                    );
+                    for (i, &e) in cold_pend.iter().enumerate() {
+                        if i < k {
+                            ids.push(e);
+                        } else {
+                            extra_remote[e as usize] = true;
+                        }
+                    }
+                    super::prefill_split::note_cold(cold_free, k as u64, (cold_pend.len() - k) as u64);
+                }
+                if !force_pend.is_empty() {
+                    // GATE ONLY: resident forced picks join the late set with no read; the rest are read late if a stage
+                    // is free, else they stay in the main pass.
+                    let (res, cold): (Vec<u32>, Vec<u32>) = force_pend.iter().partition(|&&e| pg.is_resident(layer as i32, e));
+                    let took = pg.late_read(layer as i32, &cold)?;
+                    for &e in &cold {
+                        if !took.contains(&e) {
+                            ids.push(e);
+                        }
+                    }
+                    c.late.extend_from_slice(&res);
+                    c.late.extend_from_slice(&took);
+                }
+                if !rep_pend.is_empty() {
+                    // The leg of each replicated id (`hot_split::rep_legs`, `V41_B1_HOT_REP_LEG`):
+                    // on top of the picks already split, by the box that holds it, else by the
+                    // cost model. Box 1 is the home (`partition_box2` is false for Rep): a
+                    // box-1 leg is computed here like any owned id (`b1_page_misses` above),
+                    // a box-2 leg keeps box 1's copy fresh (`touch_resident`).
+                    let mut cnt = vec![0u32; N_EXPERT as usize];
+                    for &sv in &sel_host {
+                        if (0..N_EXPERT as i32).contains(&sv) {
+                            cnt[sv as usize] += 1;
+                        }
+                    }
+                    let n1: usize = ids.iter().map(|&e| cnt[e as usize] as usize).sum();
+                    let (mut n2, mut d2) = (0usize, 0usize);
+                    for (e, &on) in extra_remote.iter().enumerate() {
+                        if on {
+                            n2 += cnt[e] as usize;
+                            d2 += 1;
+                        }
+                    }
+                    let reps: Vec<super::hot_split::RepPick> = rep_pend
+                        .iter()
+                        .map(|&e| super::hot_split::RepPick {
+                            e,
+                            picks: cnt[e as usize],
+                            b1_has: pg.is_resident(layer as i32, e),
+                            b2_held: super::b2_mirror::lookup(layer as i32, e).is_some_and(|r| r.held),
+                        })
+                        .collect();
+                    let legs = super::hot_split::rep_legs(
+                        &super::expert_pager::hot_set::leg_costs(),
+                        super::expert_pager::hot_set::rep_leg(),
+                        b as usize,
+                        &reps,
+                        n1,
+                        ids.len(),
+                        n2,
+                        d2,
+                    );
+                    for (r, &on2) in reps.iter().zip(&legs) {
+                        if r.b1_has {
+                            super::expert_pager::hot_set::clear_moving(layer as i32, r.e);
+                        }
+                        super::expert_pager::hot_set::note_rep(on2);
+                        if on2 {
+                            extra_remote[r.e as usize] = true;
+                            pg.touch_resident(layer as i32, r.e);
+                        } else {
+                            ids.push(r.e);
+                        }
                     }
                 }
                 // PREDICTED-MISS LOOK-AHEAD PREFETCH (`V41_B2_MISS_PREFETCH`,
@@ -10748,7 +12270,7 @@ impl HeterogeneousEngine {
         let PreMoeCarry {
             layer, b, cs_n_used, cs_n_embd, dump_pos, cap_ok, defer_shared, remote_split_on, split_cap,
             sparse_resid_layer, moe_group_bound, replay_offload, sparse_resid, mc0, drain_before_ensure, owns_remote_some,
-            ref mut ids, ref owns_eff, ref sel_host_remote, ref sel_host_audit, ..
+            ref mut ids, ref owns_eff, ref sel_host_remote, ref sel_host_audit, ref late, ..
         } = *c;
         let de = &self.dgpu;
         self.set_current_cached(self.dgpu.device)?;
@@ -10795,7 +12317,9 @@ impl HeterogeneousEngine {
                 // come back for these picks with the wait already over.
                 let ensure_may_evict = !replay_offload
                     && (!sparse_resid || ids.iter().any(|&e| !pg.is_resident(layer as i32, e)));
-                if drain_before_ensure && ensure_may_evict && !*lane_env::PAGER_SYNC_IGPU_OFF {
+                // `pin_pass()` (`V41_PREFILL_PIN_INFLIGHT`): every in-flight dispatch of this layer-outer pass pinned its
+                // slots, so the victim search cannot touch the other lane's live slots: no drain.
+                if drain_before_ensure && ensure_may_evict && !*lane_env::PAGER_SYNC_IGPU_OFF && !pin_pass() {
                     let _t_isync = LayerHostTimer::start(&LH_PAGER_SYNC_IGPU);
                     self.igpu.compute.synchronize()?;
                 }
@@ -10851,7 +12375,9 @@ impl HeterogeneousEngine {
                     // `ensure`, which otherwise books it as decode), and bound
                     // where its misses may land only if asked to.
                     if !speculative_append() {
-                        pg.set_count_as_prefill(true);
+                        // Book it by ROW KIND (10-14; KNOWN audit A3): decode rows (`Arena`) as decode, prefill rows as
+                        // prefill. Accounting only: `count_as_prefill` selects counters, nothing else.
+                        pg.set_count_as_prefill(!c.arena_rows);
                         // Never narrower than this layer's set: `claim`
                         // refuses to evict a slot the same call already uses.
                         let scan = prefill_scan_slots().max(ids.len());
@@ -10860,7 +12386,11 @@ impl HeterogeneousEngine {
                             pg.set_scan_window(Some((n - scan, n)));
                         }
                     }
+                    // PREFILL rows (not decode, not a verify): `V41_B1_PROTECT_OWNED` keeps box 1's owned set out of their
+                    // victim search (`ExpertPager::set_prefill_rows`).
+                    pg.set_prefill_rows(!c.arena_rows && !speculative_append());
                     let r = pg.ensure(layer as i32, &ids).map(|_| ());
+                    pg.set_prefill_rows(false);
                     pg.set_scan_window(None);
                     pg.set_count_as_prefill(false);
                     r?;
@@ -10930,10 +12460,24 @@ impl HeterogeneousEngine {
                         // only TOUCHES the remote entries and leaves the LRU slots
                         // that `ensure` just assigned intact.
                         let _t_excl = LayerHostTimer::start(&LH_EXCL);
+                        // LATE ids (design rev 3, 2.1 / r2 #1): `ensure` reset the remap to the self-map, so the main
+                        // pass must exclude them like box 2's -- the late pass computes them. Three-way exactly-once:
+                        // a late id is neither box 2's nor in this pass's `ids`.
+                        let mut excl_v: Vec<bool> = Vec::new();
+                        if !late.is_empty() {
+                            excl_v = owns_eff.clone();
+                            for &e in late.iter() {
+                                if owns_eff[e as usize] || ids.contains(&e) {
+                                    return Err(eyre!("L{layer}: late expert {e} is also box 2's or in the main pass (three-way exactly-once)"));
+                                }
+                                excl_v[e as usize] = true;
+                            }
+                        }
+                        let excl: &[bool] = if late.is_empty() { &owns_eff[..] } else { &excl_v[..] };
                         if sparse_resid {
-                            pg.mark_remote_after_ensure(|e| owns_eff[e as usize])?;
+                            pg.mark_remote_after_ensure(|e| excl[e as usize])?;
                         } else {
-                            pg.set_remote_exclusion(layer as i32, |e| owns_eff[e as usize])?;
+                            pg.set_remote_exclusion(layer as i32, |e| excl[e as usize])?;
                         }
                         drop(_t_excl);
                         let _t_audit = LayerHostTimer::start(&LH_AUDIT);
@@ -10948,8 +12492,13 @@ impl HeterogeneousEngine {
                             layer as i32,
                             &sel_host_remote,
                             pg.remap(),
-                            Some(&owns_eff[..]),
+                            Some(excl),
                         )?;
+                }
+                // LATE ids need the exclusion above; without it they keep the self-map entry and would be computed
+                // from whatever expert that slot holds (review r3 #10).
+                if !late.is_empty() && !(remote_split_on && !owns_eff.is_empty()) {
+                    return Err(eyre!("L{layer}: {} late ids but no exclusion pass (remote split off?)", late.len()));
                 }
                 // ONE stream-ordered remap upload for the whole ensure+exclusion
                 // block -- AFTER the exclusion, which is the last mutator here --
@@ -10998,7 +12547,17 @@ impl HeterogeneousEngine {
         // shared expert entirely in that case, so without this the layer would add
         // a stale `ffn_shared` and be silently wrong.
         if defer_shared {
-            self.issue_shared_expert_prefill(sd, bd, dlw, b, layer as usize, dump_pos, cap_ok, true)?;
+            let graphs_now = ms_graphs();
+            if bd.sx_defer && sx_defer_here(layer as usize, graphs_now) {
+                // `V41_DGPU_SX_DEFER`: the same call, dispatched by the driver (see `pre_moe_chain`).
+                if let Some(p) = bd.sx_pending {
+                    return Err(eyre!("L{layer}: a shared expert ({:?} of layer {}) is already deferred", p.kind, p.layer));
+                }
+                bd.sx_pending = Some(SxPending { layer, b, kind: SxKind::Presubmit, dump_pos, cap_ok, graphs_at_defer: graphs_now });
+                SX_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.issue_shared_expert_prefill(sd, bd, dlw, b, layer as usize, dump_pos, cap_ok, true)?;
+            }
         }
         let pager_window;
         let (routed_src, moe_remap, moe_packed): (
@@ -11341,7 +12900,14 @@ impl HeterogeneousEngine {
                 // error and plausible-looking output. Passing it unconditionally is
                 // a no-op today (mode 0 with an all-local remap is arithmetically
                 // identical to the plain builder) and the precondition for packing.
-                (routed_view, Some(pg.remap_dev(layer as i32)), false)
+                // The LATE pass dispatches through its lane's PRIVATE remap (late id -> slot, all else 0), never the
+                // shared per-layer one (design rev 3, 2.2 step 2).
+                let rm = if c.late_mode {
+                    pg.late_remap_dev(c.lane).ok_or_else(|| eyre!("L{layer}: late pass without the late readers"))?
+                } else {
+                    pg.remap_dev(layer as i32)
+                };
+                (routed_view, Some(rm), false)
             }
             None => (&ilw.routed, ilw.hot_remap.as_ref(), ilw.igpu_packed),
         };
@@ -12156,6 +13722,42 @@ impl HeterogeneousEngine {
                 }
             }
         }
+        // `pin_pass()`: the slots this dispatch reads stay pinned until it completes (`ExpertPager::pin_inflight`).
+        // The late pass pins its late ids (`c.ids` is set to them).
+        if pin_pass() {
+            if let Some(pg) = pager {
+                pg.pin_inflight(layer as i32, &c.ids, &ie.compute)?;
+            }
+        }
+        // A unit with LATE ids defers moe_done + the push to its join (the late result is added into `ffn_moe` first);
+        // the late pass itself never pushes (its join does).
+        if c.late_mode || !c.late.is_empty() {
+            self.set_current_cached(self.dgpu.device)?;
+            return Ok(());
+        }
+        self.moe_push_tail(bd, bi, sev, b, cs_n_embd, layer)
+    }
+
+    /// The end of a lane-layer's iGPU MoE: `moe_done`, the peer push of `bi.ffn_moe` into `bd.ffn_moe_recv`,
+    /// `moe_arrived` (what `forward_layer_post_moe_v2` waits on). Run by `pre_moe_launch`, or by the late join.
+    fn moe_push_tail(
+        &self,
+        bd: &mut BatchDgpuScratch,
+        bi: &mut BatchIgpuScratch,
+        sev: &super::engine::LayerSyncEvents,
+        b: u32,
+        cs_n_embd: usize,
+        layer: i32,
+    ) -> eyre::Result<()> {
+        self.set_current_cached(self.igpu.device)?;
+        let ie = &self.igpu;
+        if pin_pass() && CAPTURE_LAYER.contains(&layer) {
+            ie.compute.synchronize()?;
+            let n = (b as usize) * cs_n_embd;
+            let mut v = vec![0f32; n];
+            bi.ffn_moe.slice_view(0, n).copy_to_host(&mut v)?;
+            MOE_CAPTURES.lock().unwrap_or_else(|p| p.into_inner()).push((layer, b, v));
+        }
         // Record MoE-done so the iGPU xfer can wait without a host sync.
         sev.moe_done.record(&ie.compute)?;
         ie.xfer.wait_event(&sev.moe_done)?;
@@ -12193,6 +13795,11 @@ impl HeterogeneousEngine {
         sev: &super::engine::LayerSyncEvents,
         hot_active: bool,
     ) -> eyre::Result<()> {
+        // `V41_DGPU_SX_DEFER`: the combine below (or G6's, deferred into the next chain) reads
+        // `ffn_shared`; the driver dispatches a deferred shared expert before calling this.
+        if let Some(p) = bd.sx_pending {
+            return Err(eyre!("L{}: Post with the shared expert still deferred ({:?}): its combine would read a stale ffn_shared", p.layer, p.kind));
+        }
         self.set_current_cached(self.dgpu.device)?;
         let de = &self.dgpu;
         de.compute.wait_event(&sev.moe_arrived)?;
@@ -12222,6 +13829,24 @@ impl HeterogeneousEngine {
         // after box 2's wait (same f32 add, same order; nothing reads `ffn_moe_recv` in between
         // but the `V41_REMOTE_DBG` dumps, which keep the old order).
         let defer_shared = crate::knobs::DGPU_COMBINE3.on() && !*lane_env::REMOTE_DBG;
+        // Fusion group G6 (`V41_DGPU_G6_BOUNDARY`, live): DEFER this combine into the next layer's
+        // pre-attn mHC launch (`g6_boundary`). Only when the ready-first driver says the lane's next
+        // call is that chain (`g6_allow`), and only for the combine shape the kernel reproduces: the
+        // shared expert deferred into the combine (COMBINE3), no resident-expert partial, the fused
+        // decode adds (`dec_fuse`), box 2's partial (if any) through its pinned staging.
+        let g6_layer = bd.g6_allow.take();
+        let g6_mode = match g6_layer {
+            Some(_) => crate::knobs::DGPU_G6_BOUNDARY.pick(),
+            None => 0,
+        };
+        let g6_try = g6_mode != 0
+            && defer_shared
+            && !hot_active
+            && dec_fuse(b)
+            && b <= crate::g6_boundary::G6_MAX_B
+            && bd.remote_ffn_moe.is_some();
+        // Where box 2's partial went (set by the upload below when `g6_try`).
+        let mut g6_remote = G6PendingRemote::Device;
         if !defer_shared {
             let _t_combine = de.events.stage("dgpu.ffn_combine.local", &de.compute)?;
             let _t = de.events.stage("k.ffn_combine.vec_add", &de.compute)?;
@@ -12394,9 +14019,22 @@ impl HeterogeneousEngine {
                             done.synchronize()?;
                         }
                         pin.as_mut_slice()[..rows].copy_from_slice(src);
-                        dst.slice_view_mut(0, rows).copy_from_host_async(&pin.as_slice()[..rows], &de.compute)?;
-                        done.record(&de.compute)?;
-                        bd.remote_upload_pending = true;
+                        if g6_try && g6_mode == 2 {
+                            // G6 `zc`: the boundary launch reads the staging zero-copy; it records
+                            // `done` after itself (`launch_g6`).
+                            g6_remote = G6PendingRemote::Pinned;
+                        } else if g6_try {
+                            // G6 `early`: the copy on the upload stream NOW (beside whatever
+                            // `de.compute` runs), `de.compute` waits for it before the boundary launch.
+                            dst.slice_view_mut(0, rows).copy_from_host_async(&pin.as_slice()[..rows], &de.up)?;
+                            done.record(&de.up)?;
+                            de.compute.wait_event(done)?;
+                            bd.remote_upload_pending = true;
+                        } else {
+                            dst.slice_view_mut(0, rows).copy_from_host_async(&pin.as_slice()[..rows], &de.compute)?;
+                            done.record(&de.compute)?;
+                            bd.remote_upload_pending = true;
+                        }
                     }
                     _ => dst.slice_view_mut(0, rows).copy_from_host(src)?,
                 }
@@ -12439,6 +14077,19 @@ impl HeterogeneousEngine {
                 bd.remote_ffn_moe_layer, bd.remote_ffn_moe_valid,
                 l2(&local), l2(&rem), l2(&rem) / l2(&local).max(1e-9),
             );
+        }
+        if g6_try {
+            // G6: the combine's inputs are final in `de.compute`'s order (moe_arrived waited above,
+            // the shared expert and the FFN mixes queued before); the launch happens in the next
+            // layer's chain, where the time shows under `dgpu.mhc_pre_attn` (k.mhc_pre_attn.g6).
+            if std::mem::take(&mut bd.mhc_ffn_split_pending) {
+                self.dgpu.compute.wait_event(&sev.hc_mixes_ffn)?;
+            }
+            let remote = if bd.remote_ffn_moe_valid { g6_remote } else { G6PendingRemote::None };
+            bd.remote_ffn_moe_valid = false;
+            bd.g6_pending = Some(G6Pending { layer: g6_layer.unwrap_or(-1), b, remote });
+            G6_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
         }
         // Second half of the combine, AFTER the blocking wait above. Separate
         // bracket from `dgpu.ffn_combine.local` on purpose -- see the note there.
@@ -12581,6 +14232,183 @@ impl HeterogeneousEngine {
         }
         Ok(())
     }
+
+    /// Fusion group G6: the FFN combine a Post deferred, issued as the Post would have (the H2D the
+    /// `zc` mode skipped, then `hc_post_from_split_batched_add2` / `_add` into `bd.residual`, which
+    /// is the swapped `residual_next`), where the next chain cannot fuse it.
+    fn g6_flush(&self, bd: &mut BatchDgpuScratch, p: G6Pending) -> eyre::Result<()> {
+        self.set_current_cached(self.dgpu.device)?;
+        let de = &self.dgpu;
+        let b = p.b;
+        let _t_combine_remote = de.events.stage("dgpu.ffn_combine.remote", &de.compute)?;
+        if p.remote == G6PendingRemote::Pinned {
+            let rows = b as usize * N_EMBD as usize;
+            let (pin, done, dst) = match (bd.remote_ffn_moe_pin.as_ref(), bd.remote_upload_done.as_ref(), bd.remote_ffn_moe.as_mut()) {
+                (Some(p), Some(d), Some(r)) => (p, d, r),
+                _ => return Err(eyre!("G6 flush: pinned partial without its staging / event / buffer")),
+            };
+            dst.slice_view_mut(0, rows).copy_from_host_async(&pin.as_slice()[..rows], &de.compute)?;
+            done.record(&de.compute)?;
+            bd.remote_upload_pending = true;
+        }
+        if p.remote == G6PendingRemote::None {
+            let _t = de.events.stage("k.ffn_combine.hc_post_add", &de.compute)?;
+            de.hc_post.launch_from_split_batched_add(
+                &de.compute, &mut bd.residual, &bd.ffn_moe_recv, &bd.ffn_shared, &bd.after_attn_hc, &bd.split,
+                N_HC, N_EMBD, N_HC, b,
+            )?;
+        } else {
+            let _t = de.events.stage("k.ffn_combine.hc_post_add2", &de.compute)?;
+            let remote = bd.remote_ffn_moe.as_ref().ok_or_else(|| eyre!("G6 flush: no remote buffer"))?;
+            de.hc_post.launch_from_split_batched_add2(
+                &de.compute, &mut bd.residual, &bd.ffn_moe_recv, &bd.ffn_shared, remote, &bd.after_attn_hc, &bd.split,
+                N_HC, N_EMBD, N_HC, b,
+            )?;
+        }
+        G6_FLUSHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fusion group G6: the deferred combine + this layer's pre-attn mHC sub-block as ONE
+    /// `g6_boundary` launch on `de.compute` (bit-identical to `g6_flush` + `MhcArena::launch_fast`).
+    fn launch_g6(&self, bd: &mut BatchDgpuScratch, sd: &mut BatchDgpuShared, dlw: &DgpuLayerWeights, p: G6Pending) -> eyre::Result<()> {
+        use crate::g6_boundary::{G6Combine, G6Mhc, G6Remote};
+        let de = &self.dgpu;
+        let remote = match p.remote {
+            G6PendingRemote::None => None,
+            G6PendingRemote::Pinned => {
+                Some(G6Remote::Pinned(bd.remote_ffn_moe_pin.as_ref().ok_or_else(|| eyre!("G6: no pinned staging"))?, 0))
+            }
+            G6PendingRemote::Device => Some(G6Remote::Device(bd.remote_ffn_moe.as_ref().ok_or_else(|| eyre!("G6: no remote buffer"))?)),
+        };
+        de.g6.launch(
+            &de.compute,
+            G6Combine {
+                moe: &bd.ffn_moe_recv,
+                shared: &bd.ffn_shared,
+                remote,
+                after_attn: &bd.after_attn_hc,
+                resid_out: &mut bd.residual,
+            },
+            G6Mhc {
+                weight: &dlw.hc_attn_fn.buffer,
+                scale: &dlw.hc_attn_scale,
+                base: &dlw.hc_attn_base,
+                split: &mut bd.split,
+                mix_out: &mut sd.mix,
+                counters: &mut sd.mhc_counters,
+                inv_rows: &mut sd.mhc_inv_rows,
+                carry: &mut bd.hc_pre_carry,
+                write_carry: true,
+                cur_out: &mut sd.attn_cur,
+                norm_out: &mut sd.attn_input_norm,
+                norm_w: &dlw.attn_norm,
+                rms_eps: RMS_EPS,
+                sinkhorn_iters: SINKHORN_ITERS,
+                sinkhorn_eps: SINKHORN_EPS,
+            },
+            p.b,
+        )?;
+        if p.remote == G6PendingRemote::Pinned {
+            // the staging may be rewritten (next Post) only after this launch has read it
+            bd.remote_upload_done.as_ref().ok_or_else(|| eyre!("G6: no upload event"))?.record(&de.compute)?;
+            bd.remote_upload_pending = true;
+        }
+        G6_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Fusion group G4 (`V41_DGPU_G4_SHARED`): lane-layers whose input quantize + late mixes ran as `g4_qmix`.
+pub static G4_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `V41_DGPU_SX_DEFER`'s own preconditions for one lane-layer, beside the ready-first driver's
+/// `bd.sx_defer` (the step's ONE sample of the live knob; this never reads the knob itself, so a
+/// flip mid-step cannot change a lane-layer's decision):
+/// - graphs OFF (`V41_MS_GRAPHS=0`, production): with graphs ON the shared expert keeps its place
+///   (its `g.shared_expert` stage graph and the stage_b context slot stay as they were gated);
+/// - no mHC split (`V41_MS_MHC_SPLIT`, OFF): its `de.hc` mixes write `sd.mix` beside `de.compute`,
+///   which G4 also writes;
+/// - no sub-tensor dump armed on the layer (the dump syncs the stream inside the dispatch).
+/// `graphs` = the caller's ONE read of `ms_graphs()`, which it also records in `SxPending`.
+pub fn sx_defer_here(layer: usize, graphs: bool) -> bool {
+    !graphs && !ms_mhc_split() && !super::engine::subtensor_dump_armed(layer)
+}
+
+/// Fusion group G4's shape: the decode shared expert on the dp4a arm with Q8_0 weights (whose input
+/// quantize `g4_qmix` absorbs; its GEMVs are issued as before). Pure (knobs read at startup).
+pub fn g4_shape_ok(dlw: &DgpuLayerWeights, b: u32) -> bool {
+    use v4flash_core::gguf::GgufType;
+    let q8 = dlw.shared.gate.dtype == GgufType::Q8_0 && dlw.shared.up.dtype == GgufType::Q8_0 && dlw.shared.down.dtype == GgufType::Q8_0;
+    g4_rows_ok(b) && q8
+}
+
+/// The row / kernel-path half of [`g4_shape_ok`]: the dp4a arm (rows 1..=8, which quantizes the input
+/// with the wave kernel `g4_qmix` reproduces).
+pub fn g4_rows_ok(b: u32) -> bool {
+    (1..=crate::g4_shared::G4_MAX_B).contains(&b) && super::dispatch::small_b_dense_dp4a(b) && crate::q8_0::q8_quant_wave()
+}
+
+/// Fusion group G6 counters (`V41_DGPU_G6_BOUNDARY`): combines a Post deferred, boundary launches,
+/// deferred combines flushed as the old combine (the next chain could not fuse), stale ones dropped.
+pub static G6_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static G6_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static G6_FLUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static G6_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `V41_DGPU_SX_DEFER` (live): the value the last ready-first step that ended normally SAMPLED
+/// (1 / 0), or -1 (none since the last [`sx_step_sampled`]; an error exit stores -1).
+pub static SX_STEP_ON: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+/// The `ms.step` line's `sx_on` (one caller per step, after the step's forward): the sample of
+/// this step's ready-first driver (1 / 0), or -1 when the step ran another driver (the knob does
+/// nothing there). Resets to -1.
+pub fn sx_step_sampled() -> i8 {
+    SX_STEP_ON.swap(-1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `V41_DGPU_SX_DEFER`: lane-layer shared experts a chain (or `pre_moe_prep`) left pending.
+pub static SX_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// ... dispatched, by trigger (`SxFlush` order): (a) right after another lane's chain, (b) right
+/// before the lane's own Post, (d) on an idle loop with `de.compute` drained.
+pub static SX_FLUSHED: [std::sync::atomic::AtomicU64; 3] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// TEST ONLY (negative control, tests/multistream_step.rs): every flush DROPS its entry instead of
+/// launching it, so each combine reads a stale `ffn_shared`; the outputs must change.
+#[doc(hidden)]
+pub static SX_TEST_SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// TEST ONLY: entries `SX_TEST_SKIP` dropped.
+#[doc(hidden)]
+pub static SX_TEST_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// ... DROPPED unlaunched at the driver's exit: an error exit (the step is discarded), or a normal
+/// end that left one (a bug, also returned as an error). A gate expects 0.
+pub static SX_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why a deferred shared expert is dispatched (`HeterogeneousEngine::sx_flush`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SxFlush {
+    /// (a) another lane's chain was just enqueued.
+    OtherChain = 0,
+    /// (b) this lane's Post is next (its combine reads `ffn_shared`).
+    Post = 1,
+    /// (d) the ready-first loop found nothing ready and `de.compute` has drained.
+    Idle = 2,
+}
+
+/// [`G4_LAUNCHES`, `G6_DEFERRED`, `G6_LAUNCHES`, `G6_FLUSHED`, `G6_DROPPED`, `SX_DEFERRED`,
+/// `SX_FLUSHED` (a, b, d), `SX_DROPPED`] since the previous call (the `ms.step` line: one caller,
+/// the engine thread; the counters stay cumulative).
+pub fn fusion_counter_deltas() -> [u64; 10] {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<[u64; 10]> = std::sync::Mutex::new([0; 10]);
+    let now = [
+        G4_LAUNCHES.load(Relaxed), G6_DEFERRED.load(Relaxed), G6_LAUNCHES.load(Relaxed), G6_FLUSHED.load(Relaxed), G6_DROPPED.load(Relaxed),
+        SX_DEFERRED.load(Relaxed), SX_FLUSHED[0].load(Relaxed), SX_FLUSHED[1].load(Relaxed), SX_FLUSHED[2].load(Relaxed), SX_DROPPED.load(Relaxed),
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let d = std::array::from_fn(|i| now[i].wrapping_sub(last[i]));
+    *last = now;
+    d
 }
 
 /// Host wall inside the per-layer verify/prefill body, split by phase.
@@ -12899,6 +14727,121 @@ static SPECULATIVE_APPEND: std::sync::atomic::AtomicBool =
 
 pub fn speculative_append() -> bool {
     SPECULATIVE_APPEND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `V41_PREFILL_PIN_INFLIGHT`: set for the duration of a layer-outer prefill pass whose lanes pin their in-flight
+/// box-1 MoE slots (`ExpertPager::pin_inflight`). Both lanes of that pass are prefill units, so with every dispatch
+/// pinned a lane's `ensure` cannot evict the other lane's live slots and the cross-lane drain is skipped.
+static PIN_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn pin_pass() -> bool {
+    PIN_PASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `V41_PREFILL_COLD_ASYNC` for the running layer-outer pass (latched at its start; needs the pin pass, the late
+/// readers, and hot prefill off: the late pass dispatches through the pager's pool only).
+static LATE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// NEW late reads spent per layer in the current pass (`V41_PREFILL_COLD_LATE_MAX_LAYER`).
+static LATE_SPENT: [std::sync::atomic::AtomicU32; N_LAYER as usize] = [const { std::sync::atomic::AtomicU32::new(0) }; N_LAYER as usize];
+
+pub fn late_pass() -> bool {
+    LATE_PASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Late joins run (one per unit with late ids), cumulative (`LatePassStats`).
+static LATE_JOINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Cold picks a late pass would have read on box 1 but the layer's `V41_PREFILL_COLD_LATE_MAX_LAYER` budget left to
+/// box 2, cumulative (`LatePassStats`).
+static LATE_BUDGET_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Scope guard for [`late_pass`] (window pass and range pass): set, with the per-layer budget reset, on entry;
+/// cleared on drop however the pass ends (an error or a panic included).
+struct LatePassGuard;
+impl LatePassGuard {
+    fn enter(on: bool) -> Self {
+        LATE_PASS.store(on, std::sync::atomic::Ordering::Relaxed);
+        for a in LATE_SPENT.iter() {
+            a.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        LatePassGuard
+    }
+}
+impl Drop for LatePassGuard {
+    fn drop(&mut self) {
+        LATE_PASS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The counters of one late pass, for its `prefill late pass` line (path `window` = a layer-outer window pass
+/// (`V41_PREFILL_COLD_ASYNC`), `range` = a chunked encoder chunk or a CED replay (`V41_PREFILL_COLD_ASYNC_RANGE`)), so
+/// a live A/B can attribute late reads, joins and their waits to each path.
+struct LatePassStats {
+    t0: std::time::Instant,
+    pager: (u64, u64, u64, u64, u64, u64, u64),
+    totals: (u64, u64, u64),
+    joins: u64,
+    over: u64,
+}
+impl LatePassStats {
+    fn begin(pg: &super::expert_pager::ExpertPager) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        LatePassStats {
+            t0: std::time::Instant::now(),
+            pager: pg.late_stats().unwrap_or_default(),
+            totals: super::prefill_split::late_totals(),
+            joins: LATE_JOINS.load(Relaxed),
+            over: LATE_BUDGET_OVER.load(Relaxed),
+        }
+    }
+
+    fn log(self, pg: &super::expert_pager::ExpertPager, path: &str, what: &str, layers: std::ops::Range<usize>, rows: usize, ok: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (q0, rf0, ld0, res0, fb0, oe0, w0) = self.pager;
+        let (q, rf, ld, res, fb, oe, w) = pg.late_stats().unwrap_or_default();
+        let (sh0, new0, ref0) = self.totals;
+        let (sh, new, refd) = super::prefill_split::late_totals();
+        tracing::info!(
+            path, what, layers = format!("{}..{}", layers.start, layers.end), rows, ok,
+            late_new = new - new0, late_shared = sh - sh0, stage_refused = refd - ref0, budget_over = LATE_BUDGET_OVER.load(Relaxed) - self.over,
+            joins = LATE_JOINS.load(Relaxed) - self.joins, queued = q - q0, landed = ld - ld0, resident_at_join = res - res0,
+            fallback = fb - fb0, owned_evict = oe - oe0, join_wait_ms = w - w0, pager_refused = rf - rf0,
+            ms = self.t0.elapsed().as_millis() as u64, "prefill late pass"
+        );
+    }
+}
+
+/// GATE ONLY (`V41_PREFILL_CAPTURE_MOE=<layer>[,<layer>...]`, tests/late_exactness.rs): during a pin pass (a
+/// layer-outer pass, or a late range pass), each unit's final iGPU MoE output of those layers (`bi.ffn_moe` right
+/// before its push; after the late add for a late unit), in issue order. Unset / unparsable: no layer.
+static CAPTURE_LAYER: std::sync::LazyLock<Vec<i32>> = std::sync::LazyLock::new(|| {
+    std::env::var("V41_PREFILL_CAPTURE_MOE")
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default()
+});
+static MOE_CAPTURES: std::sync::Mutex<Vec<(i32, u32, Vec<f32>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Take (and clear) the captured (layer, rows, values) MoE outputs.
+pub fn take_moe_captures() -> Vec<(i32, u32, Vec<f32>)> {
+    std::mem::take(&mut *MOE_CAPTURES.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+fn late_budget_left(layer: usize) -> usize {
+    let spent = LATE_SPENT.get(layer).map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed)) as usize;
+    crate::knobs::PREFILL_COLD_LATE_MAX_LAYER.usize().saturating_sub(spent)
+}
+
+/// Scope guard for [`pin_pass`]: cleared on drop however the pass ends.
+struct PinPass;
+impl PinPass {
+    fn enter(on: bool) -> Self {
+        PIN_PASS.store(on, std::sync::atomic::Ordering::Relaxed);
+        PinPass
+    }
+}
+impl Drop for PinPass {
+    fn drop(&mut self) {
+        PIN_PASS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Scope guard: sets the speculative-append flag, clears it on drop.
@@ -13371,5 +15314,76 @@ mod lm_tests {
             s = e;
         }
         assert!(subs.last().unwrap().1 <= 4096);
+    }
+}
+
+#[cfg(test)]
+mod sx_defer_tests {
+    use super::{sx_defer_here, sx_step_sampled, SxFlush, SX_FLUSHED, SX_STEP_ON};
+    use crate::knobs::{Kind, DGPU_SX_DEFER};
+
+    /// `V41_DGPU_SX_DEFER` is LIVE (sampled once per ready-first step) and OFF by default, and the
+    /// lane-layer precondition never reads the knob: a flip mid-step cannot change a lane-layer's
+    /// decision (the step's sample, `bd.sx_defer`, is the only knob input).
+    #[test]
+    fn sx_defer_is_a_live_default_off_knob() {
+        assert!(DGPU_SX_DEFER.live, "V41_DGPU_SX_DEFER must be live");
+        assert!(matches!(DGPU_SX_DEFER.kind, Kind::Flag(false)), "V41_DGPU_SX_DEFER must default off");
+        let was = DGPU_SX_DEFER.show();
+        let here = || (0..64).map(|l| sx_defer_here(l, false)).collect::<Vec<_>>();
+        assert!(DGPU_SX_DEFER.set("0"));
+        let off = here();
+        assert!(DGPU_SX_DEFER.set("1"));
+        let on = here();
+        assert!(DGPU_SX_DEFER.set(&was));
+        assert_eq!(off, on, "sx_defer_here must not read the knob");
+        // graphs ON never defers, knob or not
+        assert!((0..64).all(|l| !sx_defer_here(l, true)));
+    }
+
+    /// The `ms.step` `sx_on` field: the sample of the step that ended normally, then -1 until the
+    /// next ready-first step.
+    #[test]
+    fn sx_step_sample_is_taken_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        SX_STEP_ON.store(1, Relaxed);
+        assert_eq!(sx_step_sampled(), 1);
+        assert_eq!(sx_step_sampled(), -1);
+        SX_STEP_ON.store(0, Relaxed);
+        assert_eq!(sx_step_sampled(), 0);
+        assert_eq!(sx_step_sampled(), -1);
+    }
+
+    /// The trigger counters: one slot per trigger, (a) / (b) / (d) in the `ms.step` order (no exit
+    /// trigger: nothing is launched at the driver's exit).
+    #[test]
+    fn sx_flush_triggers_index_their_counters() {
+        let ix = [SxFlush::OtherChain as usize, SxFlush::Post as usize, SxFlush::Idle as usize];
+        assert_eq!(ix, [0, 1, 2]);
+        assert_eq!(SX_FLUSHED.len(), ix.len());
+    }
+}
+
+#[cfg(test)]
+mod qkv_front_routing_tests {
+    use super::qkv_front_selected;
+
+    /// Every precondition on, rows 1..=8: taken; any one of them off, or rows outside the kernels'
+    /// instantiations (0, 9..=16: the f16x q_a arm in production), keeps the chain.
+    #[test]
+    fn qkv_front_takes_only_the_chain_it_reproduces() {
+        let all = |b: u32| qkv_front_selected(true, true, b, true, true, true, true, true, false);
+        for b in 1..=8 {
+            assert!(all(b), "b={b}");
+        }
+        for b in [0u32, 9, 12, 16, 64] {
+            assert!(!all(b), "b={b}");
+        }
+        for k in 0..8 {
+            let f = |i: usize| i != k;
+            let rf16 = k == 7; // the eighth case: the kv f16 round trip ON (it must be off)
+            let got = qkv_front_selected(f(0), f(1), 4, f(2), f(3), f(4), f(5), f(6), rf16);
+            assert!(!got, "precondition {k} off must keep the chain");
+        }
     }
 }

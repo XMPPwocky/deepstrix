@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use super::remote_experts::{monotonic_raw_ns, realtime_ns};
 
 /// Fields a record can carry (the largest kind must fit).
-pub const MAX_FIELDS: usize = 112;
+pub const MAX_FIELDS: usize = 128;
 
 /// One event type: a stable id and its field names, written into every file's
 /// header so the reader needs no copy of this source.

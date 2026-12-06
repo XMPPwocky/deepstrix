@@ -1095,7 +1095,13 @@ fn initialize_state(cfg: &WorkerConfig) -> eyre::Result<WorkerState> {
         tracing::info!(path = %path, "perfetto device trace attached");
     }
     let engine = engine;
-    let dgpu_scratch = DgpuScratch::alloc(dgpu)?;
+    // The serial decode's attention scores only when the serial path can run: the same condition that gives the
+    // legacy state a stub below (`legacy_ctx`), so the multistream server saves N_HEAD x ATTN_MIXED_MAX_KEYS f32.
+    #[cfg(feature = "v41")]
+    let serial_attn = !(crate::multistream::enabled() && (mtp.is_none() || crate::ms_dspark::enabled()));
+    #[cfg(not(feature = "v41"))]
+    let serial_attn = true;
+    let dgpu_scratch = DgpuScratch::alloc_opts(dgpu, serial_attn)?;
     let igpu_scratch = IgpuScratch::alloc(igpu)?;
     // Decode attention writes `n_raw + n_comp` scores per head into
     // `DgpuScratch.attn_scores`, which is sized at ATTN_MIXED_MAX_KEYS.
@@ -1148,7 +1154,8 @@ fn initialize_state(cfg: &WorkerConfig) -> eyre::Result<WorkerState> {
     // positions, so allocate a stub; the legacy handler refuses to run on it.
     #[cfg(feature = "v41")]
     // DSpark on the arena (`V41_MS_DSPARK`) runs no request on the legacy path either.
-    let legacy_ctx = if crate::multistream::enabled() && (mtp.is_none() || crate::ms_dspark::enabled()) {
+    // `serial_attn` (above) is this exact condition, negated: one evaluation for both, so they cannot drift.
+    let legacy_ctx = if !serial_attn {
         LEGACY_STUB_CTX.min(cfg.n_kv_max)
     } else {
         cfg.n_kv_max
@@ -1321,7 +1328,23 @@ fn initialize_state(cfg: &WorkerConfig) -> eyre::Result<WorkerState> {
         if v4flash_kernels::het::expert_pager::prefill_readahead() {
             pg.start_readahead(std::path::Path::new(&cfg.gguf_path))?;
         }
+        // Box-1 LATE prefill reads (`V41_PREFILL_COLD_ASYNC`, docs/v41/PREFILL_COLD_ASYNC_DESIGN.md): readers and pinned
+        // stages are static (`V41_PREFILL_COLD_READERS`, default 8; `V41_PREFILL_COLD_STAGES`, default 0 = none -- the
+        // live knob then has no effect; 16 = ~300 MB pinned of box 1's iGPU-shared RAM, so only on request).
+        // Review r3 #2: the knob-off production restart must not pin memory or start threads.
+        {
+            let env_n = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            pg.start_late_reader(std::path::Path::new(&cfg.gguf_path), env_n("V41_PREFILL_COLD_READERS", 8), env_n("V41_PREFILL_COLD_STAGES", 0))?;
+        }
         tracing::info!(elapsed_s = t0.elapsed().as_secs_f64(), "expert pager ready");
+        if std::env::var_os("V41_EXPERT_MIRROR_DIR").is_some() {
+            let (accepted, mismatched, missing) = v4flash_core::mirror_check::counters();
+            if mismatched > 0 {
+                tracing::warn!(accepted, mismatched, missing, "expert mirror: {mismatched} shards are NOT a copy of the primary (MIRROR REJECTED lines above); they read the primary only");
+            } else {
+                tracing::info!(accepted, mismatched, missing, "expert mirror verified against the primary");
+            }
+        }
         Some(pg)
     } else {
         None
@@ -2389,7 +2412,7 @@ pub(crate) fn handle_generate_stream(
     // re-run the ViT: `encode_request_images` memoises the aligner rows
     // by content hash (`WorkerState::vit_rows`), so a replayed image
     // costs only the host-side `place_rows` scatter.
-    let vl = encode_request_images(state, &req)?;
+    let vl = encode_request_images(state, &req, 0)?;
 
     // KV-cache reuse decision. There are three cases:
     //   1. No live session, or new request diverges from live mid-prefix:
@@ -3439,12 +3462,19 @@ fn finish_decode(
         if next == TOK_THINK_BEGIN {
             in_think = true;
             // Token itself is suppressed.
-        } else if next == TOK_THINK_END {
-            in_think = false;
+        } else if next == TOK_THINK_END && !in_think {
             // Token itself is suppressed.
-        } else if let Some(bytes) = state.vocab.token_text(next) {
+        } else if let Some(bytes) = if next == TOK_THINK_END { Some(&[][..]) } else { state.vocab.token_text(next) } {
             let t_stream = std::time::Instant::now();
-            let raw = gpt2_decode_token(bytes, &state.byte_decoder);
+            // `</think>`'s bytes are suppressed, but the consumer is told
+            // WHERE the reasoning ended (an empty non-reasoning chunk; see
+            // `dsml::OutputSplitter`).
+            let raw = if next == TOK_THINK_END {
+                in_think = false;
+                Vec::new()
+            } else {
+                gpt2_decode_token(bytes, &state.byte_decoder)
+            };
             // Always emit, even for empty raw — TOK_DSML's bytes are
             // routinely the model's primary signal and must be visible
             // to the scanner even though their bytes get suppressed
@@ -5191,12 +5221,22 @@ impl EncodedImages {
 }
 
 /// How many `Tower::encode_rows` results `WorkerState::vit_rows` keeps.
-/// Four covers a conversation carrying a handful of images without
-/// holding more than ~25 MiB of host RAM.
-const VIT_ROW_CACHE_MAX: usize = 4;
+/// ~6 MiB of host RAM each. The cache is an LRU and a request looks its images
+/// up in prompt order, so a request with MORE images than entries misses on
+/// every one, every turn (2026-11-30: 4 entries, 7-image conversations, 184
+/// misses to 73 hits, ~860 ms each on the engine thread before prefill).
+/// Images inside a restored prefix are no longer looked up at all
+/// (`encode_request_images`'s `from`); this covers the rest.
+const VIT_ROW_CACHE_MAX: usize = 16;
 
-/// Run the ViT + aligner for every image in `req`. No-op (and no tower
-/// required) for text-only requests.
+/// Run the ViT + aligner for every image in `req` whose block reaches token
+/// index `from` or later. No-op (and no tower required) for text-only requests.
+///
+/// `from` is the first token the caller will prefill (the restored prefix's
+/// length, 0 when unknown). Tower rows are only ever read as layer-0 inputs of
+/// prefilled tokens (`EncodedImages::row_at`), and a block wholly inside a
+/// restored prefix is already in the KV state, so it is not encoded; the
+/// restore has checked its content hash (`byte_aligned_lcp_vl`).
 ///
 /// DEVICE DISCIPLINE: `Tower::encode_rows` sets the iGPU current on this
 /// thread and leaves it there. Every text path below assumes the dGPU is
@@ -5211,11 +5251,15 @@ const VIT_ROW_CACHE_MAX: usize = 4;
 pub(crate) fn encode_request_images(
     state: &mut WorkerState,
     req: &GenerateReq,
+    from: usize,
 ) -> eyre::Result<EncodedImages> {
-    if req.images.is_empty() {
-        return Ok(EncodedImages::default());
+    if req.images.iter().all(|img| img.block_end() <= from) {
+        if !req.images.is_empty() {
+            tracing::info!(images = req.images.len(), from, "all images are inside the restored prefix; none encoded");
+        }
+        return Ok(EncodedImages { blocks: Vec::new(), spans: req.image_spans.clone() });
     }
-    let r = encode_request_images_inner(state, req);
+    let r = encode_request_images_inner(state, req, from);
     state.engine.invalidate_device_cache();
     match (r, state.dgpu.set_current()) {
         (Ok(v), Ok(())) => Ok(v),
@@ -5231,6 +5275,7 @@ pub(crate) fn encode_request_images(
 fn encode_request_images_inner(
     state: &mut WorkerState,
     req: &GenerateReq,
+    from: usize,
 ) -> eyre::Result<EncodedImages> {
     if req.images.len() != req.image_spans.len() {
         return Err(eyre!(
@@ -5246,6 +5291,9 @@ fn encode_request_images_inner(
     }
     let mut blocks = Vec::with_capacity(req.images.len());
     for (k, img) in req.images.iter().enumerate() {
+        if img.block_end() <= from {
+            continue;
+        }
         let t0 = std::time::Instant::now();
         let hash = img.image.content_hash;
         // ViT rows depend only on the normalised pixels, so the memo key
@@ -5497,11 +5545,23 @@ pub struct GenerateResult {
 /// then: `completion_tokens` is the number of tokens received and
 /// `prompt_tokens` is 0 (the handler counts the prompt itself).
 pub async fn accumulate(
-    mut rx: mpsc::Receiver<WorkerEvent>,
+    rx: mpsc::Receiver<WorkerEvent>,
     tok_dsml: Option<i32>,
     stop: Vec<String>,
 ) -> eyre::Result<GenerateResult> {
-    use crate::dsml::{DsmlEvent, DsmlScanner};
+    accumulate_with(rx, tok_dsml, stop, false).await
+}
+
+/// [`accumulate`] for a generation that starts inside a `<｜DSML｜ calls>`
+/// block when `start_in_tool_calls` (a required / named `tool_choice`,
+/// `prompt_v41::request_starts_in_tool_calls`).
+pub async fn accumulate_with(
+    mut rx: mpsc::Receiver<WorkerEvent>,
+    tok_dsml: Option<i32>,
+    stop: Vec<String>,
+    start_in_tool_calls: bool,
+) -> eyre::Result<GenerateResult> {
+    use crate::dsml::{DsmlEvent, OutputSplitter, SplitEvent};
     use crate::openai::stop::StopMatcher;
     use crate::openai::types::{ToolCall, ToolCallFunction};
 
@@ -5512,7 +5572,9 @@ pub async fn accumulate(
     let mut pending: Vec<u8> = Vec::new();
     let mut reasoning_pending: Vec<u8> = Vec::new();
     let mut last: Option<(u32, u32, FinishReason)> = None;
-    let mut scanner = DsmlScanner::new(tok_dsml.unwrap_or(-1));
+    // Reasoning / content split and the DSML scanner (`dsml::OutputSplitter`,
+    // shared with the SSE path).
+    let mut splitter = OutputSplitter::new(tok_dsml.unwrap_or(-1), start_in_tool_calls);
     let mut sm = StopMatcher::new(stop);
     let mut n_chunks: u32 = 0;
 
@@ -5529,6 +5591,37 @@ pub async fn accumulate(
         String::from_utf8(drained).unwrap()
     }
 
+    // Returns true when a stop string matched (the caller stops reading).
+    let apply = |ev: SplitEvent,
+                     text: &mut String,
+                     reasoning: &mut String,
+                     tool_calls: &mut Vec<ToolCall>,
+                     saw_tool: &mut bool,
+                     pending: &mut Vec<u8>,
+                     reasoning_pending: &mut Vec<u8>,
+                     sm: &mut StopMatcher|
+     -> bool {
+        match ev {
+            SplitEvent::Reasoning(b) => reasoning.push_str(&drain_valid_utf8(reasoning_pending, &b)),
+            SplitEvent::Dsml(DsmlEvent::Text(b)) => {
+                let s = drain_valid_utf8(pending, &b);
+                text.push_str(&sm.push(&s));
+                if sm.hit() {
+                    return true;
+                }
+            }
+            SplitEvent::Dsml(DsmlEvent::ToolCall { id, name, arguments, .. }) => {
+                // Text on the far side of a tool frame is not
+                // contiguous with the held-back tail.
+                text.push_str(&sm.flush());
+                *saw_tool = true;
+                tool_calls.push(ToolCall { id, kind: "function".into(), function: ToolCallFunction { name, arguments } });
+            }
+            SplitEvent::Dsml(DsmlEvent::ToolCallsEnd) => *saw_tool = true,
+        }
+        false
+    };
+
     'recv: while let Some(ev) = rx.recv().await {
         match ev {
             WorkerEvent::Chunk {
@@ -5537,34 +5630,10 @@ pub async fn accumulate(
                 reasoning: is_reasoning,
             } => {
                 n_chunks += 1;
-                if is_reasoning {
-                    reasoning.push_str(&drain_valid_utf8(&mut reasoning_pending, &bytes));
-                    continue;
-                }
-                for de in scanner.push_token(token_id, &bytes) {
-                    match de {
-                        DsmlEvent::Text(b) => {
-                            let s = drain_valid_utf8(&mut pending, &b);
-                            text.push_str(&sm.push(&s));
-                            if sm.hit() {
-                                tracing::info!(completion_tokens = n_chunks, "non-streaming: stop sequence matched; cancelling the generation");
-                                break 'recv;
-                            }
-                        }
-                        DsmlEvent::ToolCall {
-                            id, name, arguments, ..
-                        } => {
-                            // Text on the far side of a tool frame is not
-                            // contiguous with the held-back tail.
-                            text.push_str(&sm.flush());
-                            saw_tool = true;
-                            tool_calls.push(ToolCall {
-                                id,
-                                kind: "function".into(),
-                                function: ToolCallFunction { name, arguments },
-                            });
-                        }
-                        DsmlEvent::ToolCallsEnd => saw_tool = true,
+                for se in splitter.push(token_id, &bytes, is_reasoning) {
+                    if apply(se, &mut text, &mut reasoning, &mut tool_calls, &mut saw_tool, &mut pending, &mut reasoning_pending, &mut sm) {
+                        tracing::info!(completion_tokens = n_chunks, "non-streaming: stop sequence matched; cancelling the generation");
+                        break 'recv;
                     }
                 }
             }
@@ -5587,27 +5656,9 @@ pub async fn accumulate(
     // after it.
     if !sm.hit() {
         let length_cut = matches!(last, Some((_, _, FinishReason::Length)));
-        for de in scanner.finish(length_cut) {
-            match de {
-                DsmlEvent::Text(b) => {
-                    let s = drain_valid_utf8(&mut pending, &b);
-                    text.push_str(&sm.push(&s));
-                    if sm.hit() {
-                        break;
-                    }
-                }
-                DsmlEvent::ToolCall {
-                    id, name, arguments, ..
-                } => {
-                    text.push_str(&sm.flush());
-                    saw_tool = true;
-                    tool_calls.push(ToolCall {
-                        id,
-                        kind: "function".into(),
-                        function: ToolCallFunction { name, arguments },
-                    });
-                }
-                DsmlEvent::ToolCallsEnd => saw_tool = true,
+        for se in splitter.finish(length_cut) {
+            if apply(se, &mut text, &mut reasoning, &mut tool_calls, &mut saw_tool, &mut pending, &mut reasoning_pending, &mut sm) {
+                break;
             }
         }
     }
@@ -5627,8 +5678,8 @@ pub async fn accumulate(
         reasoning.push_str(&String::from_utf8_lossy(&reasoning_pending));
     }
     let (p, c, f) = last.ok_or_else(|| eyre!("worker closed without Done"))?;
-    let saw_malformed = scanner.saw_malformed();
-    let saw_tool = saw_tool && !scanner.cut_by_length();
+    let saw_malformed = splitter.scanner().saw_malformed();
+    let saw_tool = saw_tool && !splitter.scanner().cut_by_length();
     Ok(GenerateResult {
         text,
         reasoning: (!reasoning.is_empty()).then_some(reasoning),
@@ -5730,16 +5781,17 @@ mod accumulate_tests {
         assert_eq!(r.tool_calls.len(), 1);
         let args: serde_json::Value = serde_json::from_str(&r.tool_calls[0].function.arguments).unwrap();
         assert_eq!(args["path"], "a\nObservation: b");
-        assert_eq!(r.text, "Reading.\n\n");
+        assert_eq!(r.text, "Reading.", "the newlines before the calls block are dropped");
         assert_eq!(r.completion_tokens, 13, "no match: the worker's own counts");
     }
 
     #[tokio::test]
     async fn held_back_partial_is_released_at_a_tool_frame() {
         // "\n\n" is a prefix of the stop: held until the frame proves it
-        // cannot complete.
+        // cannot complete -- and then dropped with the calls block's
+        // leading newlines (the reference parser's content is "Reading.").
         let r = run(tool_turn(), &["\n\nObservation"]).await;
-        assert_eq!(r.text, "Reading.\n\n");
+        assert_eq!(r.text, "Reading.");
         assert_eq!(r.tool_calls.len(), 1);
     }
 

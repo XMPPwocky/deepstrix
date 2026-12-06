@@ -126,6 +126,9 @@ struct Pending {
     queued: Instant,
     /// First time it stepped aside because its KV reservation did not fit.
     room_wait: Option<Instant>,
+    /// First tick it waited with NO spare scratch state (`V41_MS_PREFILL_JOBS` all busy): the no-spare-state wait of
+    /// docs/v41/MS_PREFILL_PREEMPT_DESIGN.md 3.5, logged as `state_wait_ms` when its prefill starts.
+    no_state_since: Option<Instant>,
 }
 
 /// A prefill in flight. Each job owns a scratch single-sequence state (from
@@ -156,6 +159,22 @@ struct Prefill {
     /// Engram rows gathered AHEAD of the chunks that need them
     /// (`engram_lookahead`), contiguous blocks in token order.
     engram_ahead: EngramAhead,
+    /// Prefill SERVICE so far: wall time of this job's own units (`prefill_job_tick`, chunks and finish/replay), not
+    /// time since it started -- a job waiting through a decode phase does not age (docs/v41/MS_PREFILL_PREEMPT_DESIGN.md
+    /// 3.2). FRESH while below `V41_MS_PREEMPT_FRESH_MS`.
+    service: std::time::Duration,
+    /// LONG job (`long_job`): `V41_LONG_PREFILL_TOKENS` (live) read ONCE, when the job starts; every unit of the job
+    /// (chunks / windows, finish, replay) runs with this flag (`remote_set_long_job`), so a knob flip mid-job never
+    /// splits one job between the two regimes.
+    long_job: bool,
+}
+
+/// Whether a prefill job of `total` tokens is LONG under `V41_LONG_PREFILL_TOKENS = long_min`: strictly MORE tokens
+/// than the knob (a job of exactly `long_min` tokens is not long); 0 = never. A long job flags its box-2 requests
+/// `REQ_FLAG_LONG_JOB` and builds the frozen prefill split (`build_prefill_split`), which also turns the
+/// `V41_PREFILL_COLD_B1=short` cold reads off for it.
+fn long_job(total: usize, long_min: u64) -> bool {
+    long_min > 0 && total as u64 > long_min
 }
 
 /// A prefill job's Engram rows gathered ahead (2026-10-01): a long prefill
@@ -379,7 +398,7 @@ pub fn worker_loop_ms(mut state: WorkerState, rx: &mut mpsc::Receiver<EngineRequ
         None
     };
     let plain_lanes = PlainLanes::from_env(n_slots as usize, pipeline_min_rows());
-    let mut sched = Sched { loan, dsp, plain_lanes, trace: LiveTrace::default(), profile_acc: ProfileAcc::default(), legacy_wait_logged: None, dev_b, dev_c, head_out, parked: Vec::new(), bounce_f16, bounce_u8, phase: Phase::Decode, phase_since: Instant::now(), group_hold: None, arena, dev, streams: Vec::new(), queue: VecDeque::new(), prefills: Vec::new(), spare_states, rr: 0, tick: 0 };
+    let mut sched = Sched { loan, dsp, plain_lanes, trace: LiveTrace::default(), profile_acc: ProfileAcc::default(), legacy_wait_logged: None, dev_b, dev_c, head_out, parked: Vec::new(), bounce_f16, bounce_u8, phase: Phase::Decode, phase_since: Instant::now(), group_hold: None, interrupt_since: None, int_saved_since: Instant::now(), last_interrupt_end: None, arena, dev, streams: Vec::new(), queue: VecDeque::new(), prefills: Vec::new(), spare_states, rr: 0, tick: 0, saver: None, rewarm_due: false };
 
     // Set by a tick, cleared once the idle-transition housekeeping has run.
     let mut worked = false;
@@ -390,6 +409,11 @@ pub fn worker_loop_ms(mut state: WorkerState, rx: &mut mpsc::Receiver<EngineRequ
         // Embedding work (the embed queue) is work too.
         let embed_work = state.embed.as_ref().is_some_and(|e| e.has_work());
         let idle = !sched.has_llm_work() && !embed_work;
+        if idle {
+            // Async snapshot saves finish and are indexed before the engine blocks (the next request's probe sees them),
+            // and before the heap trim below (their captured images are freed by then).
+            sched.saves_drain(&mut state);
+        }
         if idle && worked {
             // The serial loop trims after every request; here streams overlap,
             // so trim only when the last one has drained and nothing waits.
@@ -411,7 +435,18 @@ pub fn worker_loop_ms(mut state: WorkerState, rx: &mut mpsc::Receiver<EngineRequ
                 }
             }
         }
+        // Host power profile: released only when the engine blocks with nothing queued (async saves drained,
+        // heap trimmed above); held, and refreshed, on every pass with work. A request that arrives while
+        // we block was already announced by its HTTP handler.
+        if idle {
+            crate::power::idle();
+        } else {
+            crate::power::busy();
+        }
         let msg = if idle { rx.blocking_recv() } else { match rx.try_recv() { Ok(m) => Some(m), Err(_) => None } };
+        if idle && msg.is_some() {
+            crate::power::busy();
+        }
         match msg {
             Some(EngineRequest::Generate { req, tx, session_id, cancel }) => {
                 sched.enqueue(req, tx, session_id, cancel);
@@ -423,6 +458,7 @@ pub fn worker_loop_ms(mut state: WorkerState, rx: &mut mpsc::Receiver<EngineRequ
             }
             Some(EngineRequest::Shutdown { ack }) => {
                 sched.abort_all("server shutting down");
+                sched.saves_drain(&mut state);
                 if let Some(e) = state.embed.as_mut() {
                     e.fail_all("server shutting down");
                 }
@@ -441,15 +477,21 @@ pub fn worker_loop_ms(mut state: WorkerState, rx: &mut mpsc::Receiver<EngineRequ
         // middle of a layer-major group (the group's box-2 pages, as for
         // decode), and at most V41_EMBED_MAX_SHARE % of wall time while the
         // LLM has work.
-        let mid_group = finish_group() && sched.prefills.iter().any(|p| p.job.lm_mid_group());
+        let mid_group = sched.hold();
         if let Some(e) = state.embed.as_mut() {
             if !mid_group && e.due(llm) {
                 state.progress.begin();
                 worked = true;
                 let t = Instant::now();
                 e.run_phase(&state.engine, &state.progress, sched.streams.len(), sched.prefills.len());
-                // The interrupted burst is not charged for the phase.
+                // The interrupted burst (and a running preemption interrupt) is not charged for the phase.
                 sched.phase_since += t.elapsed();
+                if let Some(it) = sched.interrupt_since.as_mut() {
+                    let el = t.elapsed();
+                    *it += el;
+                    // ... and the interrupted decode phase's start, which InterruptEnd resumes (code review r3 MINOR-2).
+                    sched.int_saved_since += el;
+                }
                 state.progress.pet();
                 continue;
             }
@@ -477,6 +519,100 @@ pub fn worker_loop_ms(mut state: WorkerState, rx: &mut mpsc::Receiver<EngineRequ
 /// alternating chunk/step made every step pay the misses back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase { Decode, Prefill }
+
+/// Why `next_phase` chose what it chose (`ms.phase` `reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    /// Stay: budget not spent / interrupt still running.
+    Keep,
+    /// Stay in prefill past the budget or the interrupt's end: a window / group holds it (design 3.1).
+    Hold,
+    /// Nothing to do on either side.
+    Idle,
+    /// The other side has no work.
+    NoWork,
+    /// The phase's burst budget is spent.
+    Budget,
+    /// Decode preempted by FRESH prefill work (an interrupt begins).
+    Preempt,
+    /// The interrupt ran out of fresh work: resume the interrupted decode phase.
+    InterruptEnd,
+    /// The interrupt hit `V41_MS_PREEMPT_MAX_MS`: resume the interrupted decode phase.
+    InterruptCap,
+    /// A request starved past `V41_MS_STARVE_S`: a NORMAL prefill phase.
+    Starved,
+    /// Every live stream is stalled behind an in-flight prefill's reservation: a NORMAL prefill phase.
+    Stalled,
+}
+
+/// Everything `next_phase` decides from, read once per tick (live knobs included).
+#[derive(Clone, Copy, Debug)]
+struct PhaseSnap {
+    phase: Phase,
+    /// `phase_since.elapsed()` (for an interrupt: since the interrupt began).
+    in_phase: std::time::Duration,
+    /// The running interrupt's age, if one runs.
+    interrupt: Option<std::time::Duration>,
+    /// Since the last interrupt ended (None = never).
+    since_interrupt_end: Option<std::time::Duration>,
+    have_pf: bool,
+    have_dec: bool,
+    /// A FRESH prefill job is in flight (design 3.2).
+    fresh: bool,
+    starved: bool,
+    /// A window / group holds the prefill phase (design 3.1).
+    hold: bool,
+    budget_prefill: std::time::Duration,
+    budget_decode: std::time::Duration,
+    preempt: bool,
+    gap: std::time::Duration,
+    cap: std::time::Duration,
+}
+
+/// The phase decision (docs/v41/MS_PREFILL_PREEMPT_DESIGN.md 3.1-3.4): `(next phase, reason, an interrupt runs after)`.
+/// Pure, so the policy is unit-tested without a scheduler.
+fn next_phase(s: &PhaseSnap) -> (Phase, Reason, bool) {
+    match (s.have_pf, s.have_dec) {
+        (false, false) => (s.phase, Reason::Idle, s.interrupt.is_some()),
+        // No live stream: a NORMAL prefill phase (an interrupt has nothing to resume: cleared, review r2 MINOR-B ii).
+        (true, false) => (Phase::Prefill, if s.phase == Phase::Prefill && s.interrupt.is_none() { Reason::Keep } else { Reason::NoWork }, false),
+        (false, true) => (
+            Phase::Decode,
+            if s.interrupt.is_some() { Reason::InterruptEnd } else if s.phase == Phase::Decode { Reason::Keep } else { Reason::NoWork },
+            false,
+        ),
+        (true, true) => {
+            // Starvation first: a NORMAL prefill phase (an interrupt is cleared, not resumed: MINOR-B i).
+            if s.starved {
+                return (Phase::Prefill, Reason::Starved, false);
+            }
+            if let Some(age) = s.interrupt {
+                let over = !s.fresh || age >= s.cap;
+                if over && !s.hold {
+                    return (Phase::Decode, if s.fresh { Reason::InterruptCap } else { Reason::InterruptEnd }, false);
+                }
+                return (Phase::Prefill, if over { Reason::Hold } else { Reason::Keep }, true);
+            }
+            // GAP: decode time since the last prefill phase of ANY kind -- since the last interrupt ended, and this decode
+            // phase's own time (a resumed one includes its pre-interrupt part) (code review r3 MINOR-1).
+            if s.phase == Phase::Decode && s.preempt && s.fresh && s.in_phase >= s.gap && s.since_interrupt_end.is_none_or(|d| d >= s.gap) {
+                return (Phase::Prefill, Reason::Preempt, true);
+            }
+            let budget = match s.phase {
+                Phase::Prefill => s.budget_prefill,
+                Phase::Decode => s.budget_decode,
+            };
+            if s.in_phase < budget {
+                return (s.phase, Reason::Keep, false);
+            }
+            match s.phase {
+                Phase::Prefill if s.hold => (Phase::Prefill, Reason::Hold, false),
+                Phase::Prefill => (Phase::Decode, Reason::Budget, false),
+                Phase::Decode => (Phase::Prefill, Reason::Budget, false),
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct ProfileAcc {
@@ -748,10 +884,15 @@ struct Sched {
     bounce_u8: v4flash_hip::DeviceBuffer<u8>,
     phase: Phase,
     phase_since: Instant,
-    /// This prefill burst ran past its budget to finish a layer-major group
-    /// (`finish_group`): since when, and units held. Logged (`hold_ms`,
-    /// `hold_units`) on the `ms.phase` line that ends the burst.
+    /// This prefill burst ran past its budget (or an interrupt past its end) because a HOLD kept it: an open window
+    /// (layer-outer or group-major) or a group-major group (`Sched::hold`): since when, and units held. Logged
+    /// (`hold_ms`, `hold_units`) on the `ms.phase` line that ends the burst.
     group_hold: Option<(Instant, u32)>,
+    /// A preemption INTERRUPT runs since (docs/v41/MS_PREFILL_PREEMPT_DESIGN.md 3.3); `int_saved_since` = the interrupted
+    /// decode phase's `phase_since` (resumed, shifted by the interrupt); `last_interrupt_end` gates the next preemption.
+    interrupt_since: Option<Instant>,
+    int_saved_since: Instant,
+    last_interrupt_end: Option<Instant>,
     arena: KvArena,
     dev: RowTablesDev,
     streams: Vec<Stream>,
@@ -761,6 +902,11 @@ struct Sched {
     /// Round-robin cursor over `prefills` for chunk ticks.
     rr: usize,
     tick: u64,
+    /// The background snapshot writer (`V41_SNAPSHOT_SAVE_ASYNC`): created at the first async save.
+    saver: Option<snapshot::AsyncSaver>,
+    /// A prefill burst just ended with `V41_B1_REWARM_AFTER_PREFILL` on: the next token boundary queues box 1's owned,
+    /// non-resident experts for the background prefetcher.
+    rewarm_due: bool,
 }
 
 /// A live perfetto trace of N decode steps (`knobs::PERFETTO_STEPS`):
@@ -847,7 +993,7 @@ impl Sched {
         if trailing_marker.is_some() {
             req.tokens.truncate(req.tokens.len() - 1);
         }
-        self.queue.push_back(Pending { req, tx, session_id, cancel, trailing_marker, prompt_tokens, queued: Instant::now(), room_wait: None });
+        self.queue.push_back(Pending { req, tx, session_id, cancel, trailing_marker, prompt_tokens, queued: Instant::now(), room_wait: None, no_state_since: None });
     }
 
     /// LLM work waits: live streams, prefills, queued or parked requests.
@@ -879,6 +1025,8 @@ impl Sched {
 
     /// One scheduler tick: a prefill chunk (or its start/finish) or a decode step.
     fn tick(&mut self, state: &mut WorkerState) -> eyre::Result<()> {
+        // Finished async snapshot saves: committed and indexed here, on the engine thread.
+        self.saves_poll(state);
         // The drafter's async ring writes (`MsDspark::settle_writes`): before any
         // prefill / admission work blocks on the iGPU, so a write's fault is
         // charged to its slot, not to an unrelated request.
@@ -941,6 +1089,12 @@ impl Sched {
         let legacy_aged = self.queue.iter().any(|p| is_legacy(p) && p.queued.elapsed() >= aging);
         if legacy_aged && !(self.streams.is_empty() && self.prefills.is_empty()) {
             tracing::debug!(queued = self.queue.len(), live = self.streams.len(), "multistream: draining the arena for an aged legacy request");
+        }
+        if self.spare_states.is_empty() {
+            let now = Instant::now();
+            for p in self.queue.iter_mut() {
+                p.no_state_since.get_or_insert(now);
+            }
         }
         let mut deferred: Vec<Pending> = Vec::new();
         while !self.spare_states.is_empty() && !self.queue.is_empty() {
@@ -1083,61 +1237,74 @@ impl Sched {
             if !started { break; }
         }
         for d in deferred.drain(..).rev() { self.queue.push_front(d); }
-        // Chunk or step? Bursts with hysteresis: stay in a phase until its
-        // budget elapses (V41_MS_PREFILL_BURST_MS / V41_MS_DECODE_BURST_MS,
-        // default 4000 each) or it runs out of work.
-        let have_pf = !self.prefills.is_empty();
-        let have_dec = !self.streams.is_empty();
-        // STARVATION RULE (2026-09-21): a request that has not started its
-        // prefill within `V41_MS_STARVE_S` (default 600) is prefilled before
-        // anything else -- the scheduler stays in the prefill phase, budget or
-        // not, until it is admitted; among starved requests the OLDEST goes
-        // first (admission order above). Everything else keeps the plain
-        // alternating bursts. `V41_MS_BURST_SCALE=1` additionally scales the
-        // bursts with the other side's backlog (decode / (1 + waiting
-        // prefills), prefill / (1 + live streams), floored).
-        // A request waiting for KV ROOM is not helped by prefilling (only
-        // decoding frees rows): it holds new admissions in the queue loop
-        // instead of forcing the prefill phase.
+        // Chunk or step? (docs/v41/MS_PREFILL_PREEMPT_DESIGN.md) Bursts with hysteresis (V41_MS_PREFILL_BURST_MS /
+        // V41_MS_DECODE_BURST_MS, live), the STARVATION RULE (V41_MS_STARVE_S: a request that has not started its prefill
+        // is prefilled before anything else; a request waiting for KV ROOM is not helped by prefilling), PREEMPTION of
+        // decode by FRESH prefill work (V41_MS_PREEMPT: a capped interrupt charged to neither burst), and one HOLD: no
+        // prefill phase ends inside an open window or a group-major group (3.1).
+        let snap = self.phase_snapshot();
+        let (next, reason, interrupt) = next_phase(&snap);
+        if reason == Reason::Idle {
+            return Ok(());
+        }
+        if reason == Reason::Hold {
+            let h = self.group_hold.get_or_insert((Instant::now(), 0));
+            h.1 += 1;
+        }
+        if next != self.phase || interrupt != self.interrupt_since.is_some() {
+            let nb = match next { Phase::Prefill => snap.budget_prefill, Phase::Decode => snap.budget_decode };
+            self.switch_phase(next, reason, interrupt, snap.starved, nb);
+        }
+        match self.phase {
+            Phase::Prefill => {
+                // Keep the box-2 prefill band open (`b2_mirror::pin_prefill_tick`).
+                v4flash_kernels::het::b2_mirror::pin_prefill_tick();
+                self.prefill_tick(state)?
+            }
+            Phase::Decode => self.decode_step(state)?,
+        }
+        Ok(())
+    }
+
+    /// No prefill phase may end here (design 3.1): an open window (layer-outer or group-major: `checkpoint_ok` is false)
+    /// always holds; a mid-group group-major unit holds under `V41_MS_FINISH_GROUP` (review r2 MINOR-A).
+    fn hold(&self) -> bool {
+        self.prefills.iter().any(|p| !p.job.checkpoint_ok()) || (finish_group() && self.prefills.iter().any(|p| p.job.lm_mid_group()))
+    }
+
+    /// The per-tick decision snapshot (live knobs read once).
+    fn phase_snapshot(&self) -> PhaseSnap {
+        let starve = std::time::Duration::from_secs(knobs::MS_STARVE_S.get());
         let starved = self.queue.iter().any(|p| p.room_wait.is_none() && p.queued.elapsed() >= starve)
             || self.prefills.iter().any(|pf| !pf.job.chunks_done() && pf.p.queued.elapsed() >= starve);
         let scale = knobs::MS_BURST_SCALE.on();
         let waiting_pf = if scale { self.prefills.len() + self.queue.len() } else { 0 };
         let live = if scale { self.streams.len() } else { 0 };
-        let budget = |ph: Phase| std::time::Duration::from_millis(match ph {
-            Phase::Prefill => (knobs::MS_PREFILL_BURST_MS.usize() / (1 + live))
-                .max(knobs::MS_PREFILL_BURST_MIN_MS.usize()) as u64,
-            Phase::Decode => (knobs::MS_DECODE_BURST_MS.usize() / (1 + waiting_pf))
-                .max(knobs::MS_DECODE_BURST_MIN_MS.usize()) as u64,
-        });
-        let next = match (have_pf, have_dec) {
-            (true, false) => Phase::Prefill,
-            (false, true) => Phase::Decode,
-            (false, false) => return Ok(()),
-            (true, true) => {
-                if starved {
-                    Phase::Prefill
-                } else if self.phase_since.elapsed() >= budget(self.phase) {
-                    match self.phase {
-                        // Not in the middle of a layer-major group: its next
-                        // unit needs the box-2 experts the group's earlier units
-                        // just paged (`PrefillJob::lm_mid_group`). At most the
-                        // rest of one group's sub-chunks (under one window's
-                        // rows through <= 6 layers; the sticky job selection in
-                        // `prefill_tick` runs exactly that job's next unit).
-                        Phase::Prefill if finish_group() && self.prefills.iter().any(|p| p.job.lm_mid_group()) => {
-                            let h = self.group_hold.get_or_insert((Instant::now(), 0));
-                            h.1 += 1;
-                            Phase::Prefill
-                        }
-                        Phase::Prefill => Phase::Decode,
-                        Phase::Decode => Phase::Prefill,
-                    }
-                } else {
-                    self.phase
-                }
-            }
-        };
+        let ms = std::time::Duration::from_millis;
+        let fresh_ms = ms(knobs::MS_PREEMPT_FRESH_MS.get());
+        PhaseSnap {
+            phase: self.phase,
+            in_phase: self.phase_since.elapsed(),
+            interrupt: self.interrupt_since.map(|t| t.elapsed()),
+            since_interrupt_end: self.last_interrupt_end.map(|t| t.elapsed()),
+            have_pf: !self.prefills.is_empty(),
+            have_dec: !self.streams.is_empty(),
+            fresh: self.prefills.iter().any(|p| p.service < fresh_ms),
+            starved,
+            hold: self.hold(),
+            budget_prefill: ms((knobs::MS_PREFILL_BURST_MS.usize() / (1 + live)).max(knobs::MS_PREFILL_BURST_MIN_MS.usize()) as u64),
+            budget_decode: ms((knobs::MS_DECODE_BURST_MS.usize() / (1 + waiting_pf)).max(knobs::MS_DECODE_BURST_MIN_MS.usize()) as u64),
+            preempt: knobs::MS_PREEMPT.on(),
+            gap: ms(knobs::MS_PREEMPT_GAP_MS.get()),
+            cap: ms(knobs::MS_PREEMPT_MAX_MS.get()),
+        }
+    }
+
+    /// Every phase change goes through here: box-2 pin band / hint / soft-map bookkeeping, the `ms.phase` line and
+    /// `hub_phase` record, and the interrupt state (design 3.3: entering saves the decode phase's start; ending by
+    /// `InterruptEnd` / `InterruptCap` resumes it shifted by the interrupt; any other end clears it unshifted).
+    fn switch_phase(&mut self, next: Phase, reason: Reason, interrupt: bool, starved: bool, next_budget: std::time::Duration) {
+        let now = Instant::now();
         if next != self.phase {
             // Box-2 pinning (`V41_B2_PIN`): a prefill phase gets a band of
             // unpinned slots, and the next decode phase restores what it released.
@@ -1158,29 +1325,52 @@ impl Sched {
                     v4flash_kernels::het::b2_mirror::pin_enter_decode(),
                 ),
             };
-            tracing::info!(from = ?self.phase, to = ?next, live = self.streams.len(), prefills = self.prefills.len(), queued = self.queue.len(),
-                burst_ms = self.phase_since.elapsed().as_millis() as u64, next_budget_ms = budget(next).as_millis() as u64, starved,
+            // Only when the prefill work is DONE (a decode burst in the middle of a long prefill is not the end of its
+            // evictions), and only with the owned set protected (else the rewarm reads just get evicted again).
+            if self.phase == Phase::Prefill && next == Phase::Decode && self.prefills.is_empty()
+                && v4flash_kernels::knobs::B1_REWARM_AFTER_PREFILL.on() && v4flash_kernels::knobs::B1_PROTECT_OWNED.on()
+            {
+                self.rewarm_due = true;
+            }
+            tracing::info!(from = ?self.phase, to = ?next, reason = ?reason, interrupt, live = self.streams.len(), prefills = self.prefills.len(),
+                queued = self.queue.len(), burst_ms = self.phase_since.elapsed().as_millis() as u64,
+                next_budget_ms = next_budget.as_millis() as u64, starved,
                 pin_released, pin_restore, hold_units = self.group_hold.map_or(0, |h| h.1),
                 hold_ms = self.group_hold.map_or(0, |h| h.0.elapsed().as_millis() as u64), "ms.phase");
             let code = |p: &Phase| match p { Phase::Decode => 0.0, Phase::Prefill => 1.0 };
             v4flash_kernels::het::evtrace::emit(&v4flash_kernels::het::evtrace_kinds::HUB_PHASE, &[
                 v4flash_kernels::het::evtrace::now(), code(&self.phase), code(&next), self.streams.len() as f64,
                 self.prefills.len() as f64, self.queue.len() as f64, self.phase_since.elapsed().as_secs_f64() * 1e3,
-                budget(next).as_secs_f64() * 1e3, f64::from(u8::from(starved)), pin_released as f64, pin_restore as f64,
+                next_budget.as_secs_f64() * 1e3, f64::from(u8::from(starved)), pin_released as f64, pin_restore as f64,
             ]);
-            self.phase = next;
-            self.phase_since = Instant::now();
             self.group_hold = None;
+        } else {
+            tracing::info!(phase = ?next, reason = ?reason, interrupt, "ms.phase interrupt state");
         }
-        match self.phase {
-            Phase::Prefill => {
-                // Keep the box-2 prefill band open (`b2_mirror::pin_prefill_tick`).
-                v4flash_kernels::het::b2_mirror::pin_prefill_tick();
-                self.prefill_tick(state)?
+        match (self.interrupt_since, interrupt) {
+            (None, true) => {
+                self.int_saved_since = self.phase_since;
+                self.interrupt_since = Some(now);
+                self.phase_since = now;
             }
-            Phase::Decode => self.decode_step(state)?,
+            (Some(t), false) => {
+                self.interrupt_since = None;
+                self.last_interrupt_end = Some(now);
+                self.phase_since = if next == Phase::Decode && matches!(reason, Reason::InterruptEnd | Reason::InterruptCap) {
+                    // Resume the interrupted decode phase: its budget is not charged for the interrupt.
+                    self.int_saved_since + t.elapsed()
+                } else {
+                    now
+                };
+            }
+            (Some(_), true) => {}
+            (None, false) => {
+                if next != self.phase {
+                    self.phase_since = now;
+                }
+            }
         }
-        Ok(())
+        self.phase = next;
     }
 
     /// Probe the snapshot index, restore the longest prefix into the scratch
@@ -1189,6 +1379,15 @@ impl Sched {
     /// this fails).
     fn start_prefill(&mut self, state: &mut WorkerState, p: Pending, mut kv: v4flash_kernels::het::HetModelState, slot: u32) -> Result<Prefill, (Pending, v4flash_kernels::het::HetModelState, eyre::Report)> {
         let t0 = Instant::now();
+        // An async snapshot save still being written that this prompt could restore (its tokens are a prefix of the
+        // prompt's): wait for it and index it before the probe. Others keep writing.
+        if let Some(s) = self.saver.as_mut().filter(|s| s.in_flight() > 0) {
+            let t = Instant::now();
+            let n = s.drain_prefix_of(&mut state.snapshot_index, &p.req.tokens);
+            if n > 0 {
+                tracing::info!(saves = n, waited_ms = t.elapsed().as_millis() as u64, "multistream: waited for an async snapshot save before the probe");
+            }
+        }
         save_live_if_dirty(state);
         state.live = None;
         if let Err(e) = kv.reset_in_place(state.dgpu, state.igpu) { return Err((p, kv, e)); }
@@ -1289,11 +1488,12 @@ impl Sched {
         // keeps the mode it started with.
         // Vision: run the tower now (dGPU, between steps) so the chunk inputs
         // can splice the aligned rows in at the image positions.
-        let vl = match encode_request_images(state, &p.req) {
+        let vl = match encode_request_images(state, &p.req, pos0 as usize) {
             Ok(v) => v,
             Err(e) => return Err((p, kv, e)),
         };
-        let mut pf = Prefill { p, slot, job, kv, prefix, compressed, started: t0, vl, prefilled_marker, engram_ahead: EngramAhead::default() };
+        let long_job = long_job(job.total(), crate::knobs::LONG_PREFILL_TOKENS.get());
+        let mut pf = Prefill { p, slot, job, kv, prefix, compressed, started: t0, vl, prefilled_marker, engram_ahead: EngramAhead::default(), service: std::time::Duration::ZERO, long_job };
         if prefilled_marker.is_some() {
             pf.p.trailing_marker = None; // consumed (`admit_stream` reads `prefilled_marker`)
         }
@@ -1312,12 +1512,29 @@ impl Sched {
         // window closes: alternating units between two jobs would make box 2's
         // pool hold both jobs' group unions at once, which is the paging the
         // window exists to avoid. Otherwise round-robin as before.
+        let fresh_ms = std::time::Duration::from_millis(knobs::MS_PREEMPT_FRESH_MS.get());
+        let aging = std::time::Duration::from_secs(knobs::MS_AGING_S.get());
+        let fresh_first = knobs::MS_PREEMPT.on();
         let i = match self.prefills.iter().position(|p| !p.job.checkpoint_ok()) {
             Some(j) => j,
             None => {
-                let i = self.rr % self.prefills.len();
-                self.rr = self.rr.wrapping_add(1);
-                i
+                // Preemption (design 3.4): an AGED fresh job, then fresh jobs by fewest remaining rows; then round-robin.
+                let fresh = || self.prefills.iter().enumerate().filter(|(_, p)| p.service < fresh_ms);
+                let pick = if !fresh_first {
+                    None
+                } else if let Some((j, _)) = fresh().filter(|(_, p)| p.p.queued.elapsed() >= aging).max_by_key(|(_, p)| p.p.queued.elapsed()) {
+                    Some(j)
+                } else {
+                    fresh().min_by_key(|(_, p)| p.job.total().saturating_sub(p.job.done_rows())).map(|(j, _)| j)
+                };
+                match pick {
+                    Some(j) => j,
+                    None => {
+                        let i = self.rr % self.prefills.len();
+                        self.rr = self.rr.wrapping_add(1);
+                        i
+                    }
+                }
             }
         };
         let mut pf = self.prefills.remove(i);
@@ -1364,7 +1581,19 @@ impl Sched {
         // only; the live streams keep going. The engine-level drain/redial is
         // still done, since a box-2 fault leaves tickets in flight.
         let (tx, slot) = (pf.p.tx.clone(), pf.slot);
-        match self.prefill_job_tick(state, pf, i) {
+        if pf.service.is_zero() {
+            // `state_wait_ms`: from the first tick with no spare scratch state to now (0 = never waited for one).
+            tracing::info!(slot, prompt = pf.job.total(), start_wait_ms = pf.p.queued.elapsed().as_millis() as u64,
+                state_wait_ms = pf.p.no_state_since.map_or(0, |t| t.elapsed().as_millis() as u64),
+                interrupt = self.interrupt_since.is_some(), "multistream: prefill start");
+        }
+        let t_unit = Instant::now();
+        let r = self.prefill_job_tick(state, pf, i);
+        // SERVICE (design 3.2): the unit's wall time, finish/replay included; a finished job has already left `prefills`.
+        if let Some(q) = self.prefills.iter_mut().find(|q| q.slot == slot) {
+            q.service += t_unit.elapsed();
+        }
+        match r {
             Ok(()) => Ok(()),
             Err((kv, e)) => {
                 tracing::error!(error = %e, "multistream: prefill failed; failing that request only");
@@ -1415,9 +1644,8 @@ impl Sched {
         if let Err(e) = self.lend_loan(state) {
             return Err((Some(pf.kv), e));
         }
-        // Every unit of the job (chunks, finish, replay) says whether it is long.
-        let long_min = crate::knobs::LONG_PREFILL_TOKENS.get() as usize;
-        state.engine.remote_set_long_job(long_min > 0 && pf.job.total() > long_min);
+        // Every unit of the job (chunks, finish, replay) says whether it is long (latched at the job's start).
+        state.engine.remote_set_long_job(pf.long_job);
         if !pf.job.chunks_done() {
             let t = Instant::now();
             if let Some(pg) = state.pager.as_mut() {
@@ -1524,7 +1752,7 @@ impl Sched {
         kv.restore_compressor_lending();
         // Snapshot the prompt (the legacy path saves here too, before the marker).
         flush_expert_stats(state);
-        if pf.prefilled_marker.is_none() {
+        if pf.prefilled_marker.is_none() && !(knobs::SNAPSHOT_SAVE_ASYNC.on() && self.save_async(state, &pf)) {
             let tokens_saved: Vec<i32> = pf.prefix.clone();
             match checkpoint_spans(&pf.p.req.image_spans, tokens_saved.len()).and_then(|spans_saved| snapshot::save(&pf.kv, &tokens_saved, &spans_saved, state.dgpu, state.igpu, &state.model_fingerprint,
                 state.snapshot_index.root(), state.vocab.as_ref(), &state.byte_decoder, pf.p.session_id.as_deref())) {
@@ -1537,6 +1765,68 @@ impl Sched {
             }
         }
         self.try_admit(state, pf, logits)
+    }
+
+    /// `V41_SNAPSHOT_SAVE_ASYNC`: the post-replay snapshot of `pf`'s prompt through the background writer. The device
+    /// reads run HERE (`snapshot::capture`, into host memory), at the point the synchronous save ran: `pf.kv` is the
+    /// job's own scratch state, quiescent after the replay, and goes back to `spare_states` only after admission, so
+    /// nothing can change it under the reads; the writer never touches the device. Returns false (the caller saves
+    /// synchronously, as before) when the capture would exceed `V41_SNAPSHOT_ASYNC_MAX_MB` with the saves in flight,
+    /// or the writer cannot take it; true when the save is queued, or the capture failed (logged, as a failed save).
+    fn save_async(&mut self, state: &mut WorkerState, pf: &Prefill) -> bool {
+        let need = snapshot::image_bytes(&pf.kv);
+        let held = self.saver.as_ref().map_or(0, |s| s.in_flight_bytes());
+        let cap = knobs::SNAPSHOT_ASYNC_MAX_MB.get().saturating_mul(1 << 20);
+        let image_cap = knobs::SNAPSHOT_ASYNC_MAX_IMAGE_MB.get().saturating_mul(1 << 20);
+        if need > image_cap || held.saturating_add(need) > cap {
+            tracing::info!(need_mib = need >> 20, held_mib = held >> 20, cap_mib = cap >> 20, image_cap_mib = image_cap >> 20,
+                "multistream: async snapshot over a memory cap; saving synchronously");
+            return false;
+        }
+        let t = Instant::now();
+        let tokens: Vec<i32> = pf.prefix.clone();
+        let req = match checkpoint_spans(&pf.p.req.image_spans, tokens.len()).and_then(|image_spans| {
+            snapshot::capture(&pf.kv, state.dgpu, state.igpu)
+                .map(|image| snapshot::SaveRequest { image, tokens, image_spans, session_id: pf.p.session_id.clone(), capture_ms: t.elapsed().as_millis() as u64 })
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "multistream: snapshot.capture failed");
+                return true;
+            }
+        };
+        let image_mib = req.image.bytes() >> 20;
+        let saver = self.saver.get_or_insert_with(|| {
+            snapshot::AsyncSaver::new(state.snapshot_index.root().to_path_buf(), state.model_fingerprint.clone(),
+                snapshot::key_fn(state.vocab.clone(), state.byte_decoder.clone()))
+        });
+        match saver.submit(req) {
+            Ok(()) => {
+                tracing::info!(slot = pf.slot, tokens = pf.prefix.len(), image_mib, capture_ms = t.elapsed().as_millis() as u64, in_flight = saver.in_flight(),
+                    "multistream: snapshot captured (async save queued)");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "multistream: async snapshot writer unavailable; saving synchronously");
+                false
+            }
+        }
+    }
+
+    /// Commit and index the async snapshot saves the writer has finished (non-blocking).
+    fn saves_poll(&mut self, state: &mut WorkerState) {
+        if let Some(s) = self.saver.as_mut().filter(|s| s.in_flight() > 0) {
+            s.poll(&mut state.snapshot_index);
+        }
+    }
+
+    /// Wait for every async snapshot save in flight and index it.
+    fn saves_drain(&mut self, state: &mut WorkerState) {
+        if let Some(s) = self.saver.as_mut().filter(|s| s.in_flight() > 0) {
+            let t = Instant::now();
+            let n = s.drain(&mut state.snapshot_index);
+            tracing::info!(saves = n, waited_ms = t.elapsed().as_millis() as u64, "multistream: async snapshot saves drained");
+        }
     }
 
     /// Admit a prefilled request into the slot it reserved before its prefill
@@ -1571,7 +1861,7 @@ impl Sched {
         }
         if let Err(e) = self.arena.fill_reserved(slot, &pf.kv, pos, &state.engine.dgpu.compute) { return Err((Some(pf.kv), e)); }
         if let Err(e) = state.engine.dgpu.compute.synchronize() { return Err((Some(pf.kv), e)); }
-        let Prefill { p: pp, slot: _, job, kv: kv_done, prefix, compressed, started, vl: _, prefilled_marker, engram_ahead: _ } = pf;
+        let Prefill { p: pp, slot: _, job, kv: kv_done, prefix, compressed, started, vl: _, prefilled_marker, engram_ahead: _, service: _, long_job: _ } = pf;
         self.spare_states.push(kv_done);
         let pf = PrefillDone { p: pp, job, prefix, compressed, started, prefilled_marker };
         self.admit_stream(state, pf, slot, logits).map_err(|e| (None, e))
@@ -1613,8 +1903,12 @@ impl Sched {
                 }
             }
         }
+        // `V41_PREFILL_COLD_B1` totals (cumulative): cold box-2 picks box 1 already held / read on box 1 / left to box 2.
+        let (cold_b1_free, cold_b1_read, cold_b2) = v4flash_kernels::het::prefill_split::cold_totals();
+        let (cold_late_shared, cold_late_new, cold_late_refused) = v4flash_kernels::het::prefill_split::late_totals();
         tracing::info!(slot, prompt = pf.prefix.len(), restored = pf.prefix.len() - pf.job.total(), prefill_ms = pf.started.elapsed().as_millis() as u64,
-            lm_windows = pf.job.lm_windows_run(), reserved = self.arena.reserved_positions(slot), live = self.streams.len() + 1, "multistream: stream admitted");
+            lm_windows = pf.job.lm_windows_run(), reserved = self.arena.reserved_positions(slot), live = self.streams.len() + 1,
+            cold_b1_free, cold_b1_read, cold_b2, cold_late_shared, cold_late_new, cold_late_refused, "multistream: stream admitted");
         self.streams.push(s);
         Ok(())
     }
@@ -1629,10 +1923,10 @@ impl Sched {
             // reservation: run the prefill (it becomes a runnable stream)
             // instead of spinning here until the decode burst ends.
             if !self.prefills.is_empty() && self.phase == Phase::Decode {
-                let pin_released = v4flash_kernels::het::b2_mirror::pin_enter_prefill();
-                tracing::info!(stalled = stalled.len(), prefills = self.prefills.len(), pin_released, "multistream: every stream stalled; prefill phase");
-                self.phase = Phase::Prefill;
-                self.phase_since = Instant::now();
+                tracing::info!(stalled = stalled.len(), prefills = self.prefills.len(), "multistream: every stream stalled; prefill phase");
+                // A NORMAL prefill phase through the one switch (design 3.6): pins, hints, log, interrupt state cleared.
+                let nb = self.phase_snapshot().budget_prefill;
+                self.switch_phase(Phase::Prefill, Reason::Stalled, false, false, nb);
             }
             Ok(())
         } else {
@@ -1718,9 +2012,10 @@ impl Sched {
                     // own numbers, and the holder / pre-warm / KEEP totals.
                     let (share1, swaps, b1_new, b2_new, keep) = hot_set::il_stats();
                     let (holder_b1, holder_b2) = hot_set::holder_totals();
+                    let (rep_b1, rep_b2) = hot_set::rep_totals();
                     tracing::info!(owned, per_layer = owned / v4flash_kernels::config::N_LAYER as usize, mass = format!("{mass:.3}"), changed,
                         picks = hot_set::picks_seen(), interleave = hot_set::interleave_active(), returning = hot_set::returning(),
-                        share1 = format!("{share1:.3}"), swaps, b1_new, b2_new, keep, holder_b1, holder_b2,
+                        share1 = format!("{share1:.3}"), swaps, b1_new, b2_new, keep, holder_b1, holder_b2, rep_b1, rep_b2,
                         prewarm_queued = hot_set::prewarm_queued(), keep_queued = v4flash_kernels::het::b2_mirror::keep_queued_total(),
                         "multistream: box-1 hot set refreshed");
                 } else {
@@ -1740,11 +2035,20 @@ impl Sched {
         let ring_settle_ms = self.dsp.as_mut().map(|d| d.settle_writes()).unwrap_or(0.0);
         if let Some(pg) = state.pager.as_mut() {
             pg.drain_prefetched()?;
+            // `V41_B1_REWARM_AFTER_PREFILL`: the burst's evictions of box 1's OWNED experts (decoder layers first) go on the
+            // low-priority rewarm queue, drained below after the hot-set newcomers.
+            if std::mem::take(&mut self.rewarm_due) {
+                let ids = pg.owned_not_resident();
+                let queued = v4flash_kernels::het::expert_pager::hot_set::set_rewarm(&ids);
+                tracing::info!(owned_not_resident = ids.len(), queued, per_step = v4flash_kernels::knobs::B1_HOT_PREWARM_STEP.usize(),
+                    protect_fallback = pg.protect_owned_fallback(), "b1 rewarm after prefill");
+            }
             // HOT SPLIT pre-warm (design 5): box-1 newcomers of the last
             // refreshes, a few per step (empty outside an interleave / return).
             let n = v4flash_kernels::knobs::B1_HOT_PREWARM_STEP.usize();
             if n > 0 {
                 let batch = v4flash_kernels::het::expert_pager::hot_set::take_prewarm(n);
+                let mut full = false;
                 for (i, &(l, e)) in batch.iter().enumerate() {
                     if pg.prefetch_now(l, e).is_none() {
                         // The in-flight cap is full: this one and the rest back to
@@ -1752,7 +2056,20 @@ impl Sched {
                         for &(l2, e2) in batch[i..].iter().rev() {
                             v4flash_kernels::het::expert_pager::hot_set::requeue_prewarm(l2, e2);
                         }
+                        full = true;
                         break;
+                    }
+                }
+                // Rewarm (`V41_B1_REWARM_AFTER_PREFILL`): only the budget the newcomers left, and only with room.
+                if !full && batch.len() < n && v4flash_kernels::knobs::B1_REWARM_AFTER_PREFILL.on() {
+                    let rw = v4flash_kernels::het::expert_pager::hot_set::take_rewarm(n - batch.len());
+                    for (i, &(l, e)) in rw.iter().enumerate() {
+                        if pg.prefetch_now(l, e).is_none() {
+                            for &(l2, e2) in rw[i..].iter().rev() {
+                                v4flash_kernels::het::expert_pager::hot_set::requeue_rewarm(l2, e2);
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -2008,6 +2325,12 @@ impl Sched {
         if profile {
             v4flash_kernels::het::trace::phase::reset();
         }
+        // Box-1 decode paging of THIS step (`hub_b1`, every step): counters at the step's start.
+        let b1_start = (pager.as_ref().map(|pg| pg.counters()), v4flash_core::hedge::ENGRAM.snapshot(), v4flash_core::hedge::EXPERT.snapshot(),
+            pager.as_ref().map_or(0, |pg| pg.protect_owned_fallback()));
+        // `V41_DGPU_SX_DEFER` (live): clear the per-step sample so `sx_on` below is THIS step's
+        // (a step that skipped its line must not leak its value into a non-ready-first step).
+        let _ = v4flash_kernels::het::forward_prefill::sx_step_sampled();
         let t_fwd = Instant::now();
         // Two-lane pipelined step (default for >= 2 rows, `V41_MS_PIPELINE=0`
         // disables): lane B's layer runs under lane A's box-2 wait.
@@ -2142,6 +2465,10 @@ impl Sched {
         Ok::<_, eyre::Report>(targets)
         })?;
         let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1e3;
+        // `ms.step` `sx_on`: the value this step's ready-first driver sampled (1 / 0; one read for
+        // the whole step), -1 = another driver ran (the knob does nothing there). An A/B analyzer
+        // attributes steps to arms by it, not by the knob file's timestamps.
+        let sx_on = v4flash_kernels::het::forward_prefill::sx_step_sampled();
         // The forward's final dGPU sync returned (causality rule (b), N1).
         let t_fwd_sync = v4flash_kernels::het::forward_prefill::take_fwd_sync();
         if ev_on && t_fwd_sync.is_finite() {
@@ -2322,6 +2649,12 @@ impl Sched {
                         ev.insert(k.into(), v as f64);
                     }
                 }
+                let (gd, gr, ar, a2, bar) = v4flash_kernels::het::b2_mirror::take_admit_gate_stats();
+                if ev_on {
+                    for (k, v) in [("sub_gated_distinct", gd), ("sub_gated_repeat", gr), ("sub_admits_weight", ar), ("sub_admits_second", a2), ("sub_gate_bar", bar as u64)] {
+                        ev.insert(k.into(), v as f64);
+                    }
+                }
                 for (name, v) in [("sub.predicted_miss", p as f64), ("sub.reads_avoided", av as f64), ("sub.picks_swapped", sw as f64), ("sub.blocked", bl as f64), ("sub.plan_failed", fl as f64), ("sub.admits_queued", ad as f64), ("sub.incoming_covered", inc as f64), ("sub.admits_gated", gated as f64)] {
                     let e = acc.stages.entry(("host", name)).or_insert((0.0, 0));
                     e.0 += v; e.1 += 1;
@@ -2378,10 +2711,13 @@ impl Sched {
                 // one observed rollup read 381 misses and 1.66 s of read inside a
                 // 295 ms forward. Snapshot at the top and bottom of THIS step to
                 // fix. Until then, treat a large value as "a prefill happened".
+                // Since 10-14 decode `ensure` is booked as decode: prefill + decode keeps these fields' meaning
+                // (every box-1 miss since the previous profiled step). The per-step decode split is `hub_b1`.
                 let c = pg.counters();
-                let (dm, dr) = (c.prefill_misses.saturating_sub(acc.last_misses), c.prefill_read_ns.saturating_sub(acc.last_read_ns));
-                acc.last_misses = c.prefill_misses;
-                acc.last_read_ns = c.prefill_read_ns;
+                let (all_m, all_r) = (c.prefill_misses + c.decode_misses, c.prefill_read_ns + c.decode_read_ns);
+                let (dm, dr) = (all_m.saturating_sub(acc.last_misses), all_r.saturating_sub(acc.last_read_ns));
+                acc.last_misses = all_m;
+                acc.last_read_ns = all_r;
                 if ev_on {
                     ev.insert("b1_misses".into(), dm as f64);
                     ev.insert("b1_read_ms".into(), dr as f64 / 1e6);
@@ -2592,6 +2928,20 @@ impl Sched {
             let s = self.streams.remove(r);
             finish(state, &mut self.arena, s, f)?;
         }
+        let b1 = b1_step(state.pager.as_ref(), &b1_start);
+        if ev_on {
+            let mut pairs: Vec<(&str, f64)> = vec![("step", step_id as f64), ("rows", b as f64)];
+            pairs.extend(b1.iter().copied());
+            v4flash_kernels::het::evtrace::emit_named(&v4flash_kernels::het::evtrace_kinds::HUB_B1, &pairs);
+        }
+        let b1v = |k: &str| b1.iter().find(|p| p.0 == k).map_or(0.0, |p| p.1);
+        // dGPU fusion groups G4 / G6 since the previous `ms.step` (lane-layers: G4 launches; G6 combines
+        // deferred by a Post, fused into the next chain, flushed as the old combine, dropped stale), and
+        // `V41_DGPU_SX_DEFER` (shared experts deferred; dispatched (a) behind another lane's chain, (b) at
+        // the lane's own Post -- on its own path --, (d) on an idle loop with the dGPU drained; dropped
+        // unlaunched by an error exit); `sx_on` = the step's sample of the live knob (above).
+        let [g4_n, g6_def, g6_n, g6_flush, g6_drop, sx_def, sx_a, sx_b, sx_d, sx_drop] =
+            v4flash_kernels::het::forward_prefill::fusion_counter_deltas();
         // DEBUG on its own target (off by default: one ~460-byte line per decode step,
         // 86% of the server log); `RUST_LOG=deepstrix_server=info,info,ms_step=debug`
         // turns it on. The Engram counters it swaps are reset / overwritten every step.
@@ -2602,7 +2952,9 @@ impl Sched {
             chain_waits, chain_wait_us, ring_settle_ms = format!("{ring_settle_ms:.2}"),
             engram_gather_ms = format!("{:.2}", ENGRAM_GATHER_US.swap(0, Ordering::Relaxed) as f64 / 1e3),
             engram_t0_ms = format!("{:.2}", ENGRAM_TABLE_US[0].swap(0, Ordering::Relaxed) as f64 / 1e3),
-            engram_t1_ms = format!("{:.2}", ENGRAM_TABLE_US[1].swap(0, Ordering::Relaxed) as f64 / 1e3), spec_streams = %spec_streams, live_emitted = %live_emitted, draft_ms = format!("{draft_wall_ms:.1}"), "ms.step");
+            engram_t1_ms = format!("{:.2}", ENGRAM_TABLE_US[1].swap(0, Ordering::Relaxed) as f64 / 1e3), spec_streams = %spec_streams, live_emitted = %live_emitted, draft_ms = format!("{draft_wall_ms:.1}"),
+            b1_dec_misses = b1v("dec_misses"), b1_dec_read_ms = format!("{:.2}", b1v("dec_read_ms")), b1_dec_ensure_ms = format!("{:.2}", b1v("dec_ensure_ms")),
+            g4_n, g6_def, g6_n, g6_flush, g6_drop, sx_on, sx_def, sx_a, sx_b, sx_d, sx_drop, "ms.step");
         if ev_on {
             let lanes = if lanes3 { 3.0 } else if stagger2 || pipelined { 2.0 } else { 1.0 };
             for (k, v) in [("t_end", v4flash_kernels::het::evtrace::now()), ("live", self.streams.len() as f64), ("lanes", lanes),
@@ -2616,8 +2968,64 @@ impl Sched {
             v4flash_kernels::het::evtrace::emit(k, &v);
             v4flash_kernels::het::evtrace_kinds::clear_step();
         }
+        log_hedges(step_id);
         Ok(())
     }
+}
+
+/// The step's `hub_b1` fields: pager counter deltas since `start` (taken before the forward), the hedge counters'
+/// deltas, the protected-claim fallbacks; `pf_*` = prefill paging since the previous step's end (`B1_LAST_END`).
+#[allow(clippy::type_complexity)]
+fn b1_step(
+    pg: Option<&v4flash_kernels::het::ExpertPager>,
+    start: &(Option<v4flash_kernels::het::expert_pager::PagerCounters>, [u64; 7], [u64; 7], u64),
+) -> Vec<(&'static str, f64)> {
+    static B1_LAST_END: std::sync::Mutex<Option<v4flash_kernels::het::expert_pager::PagerCounters>> = std::sync::Mutex::new(None);
+    let mut v: Vec<(&'static str, f64)> = Vec::with_capacity(11);
+    let (e1, x1) = (v4flash_core::hedge::ENGRAM.snapshot(), v4flash_core::hedge::EXPERT.snapshot());
+    if let (Some(pg), Some(c0)) = (pg, start.0) {
+        let c1 = pg.counters();
+        let d = c1 - c0;
+        v.push(("dec_requests", d.decode_requests as f64));
+        v.push(("dec_misses", d.decode_misses as f64));
+        v.push(("dec_read_ms", d.decode_read_ns as f64 / 1e6));
+        v.push(("dec_ensure_ms", d.decode_ensure_ns as f64 / 1e6));
+        if let Ok(mut last) = B1_LAST_END.lock() {
+            if let Some(l) = *last {
+                v.push(("pf_misses", c0.prefill_misses.saturating_sub(l.prefill_misses) as f64));
+                v.push(("pf_read_ms", c0.prefill_read_ns.saturating_sub(l.prefill_read_ns) as f64 / 1e6));
+            }
+            *last = Some(c1);
+        }
+        v.push(("protect_fallback", pg.protect_owned_fallback().saturating_sub(start.3) as f64));
+    }
+    v.push(("eng_hedge_fired", e1[1].saturating_sub(start.1[1]) as f64));
+    v.push(("eng_hedge_won_mirror", e1[4].saturating_sub(start.1[4]) as f64));
+    v.push(("exp_hedge_fired", x1[1].saturating_sub(start.2[1]) as f64));
+    v.push(("exp_hedge_won_mirror", x1[4].saturating_sub(start.2[4]) as f64));
+    v
+}
+
+/// Every `HEDGE_LOG_STEPS` decode steps, if any hedged read fired since the last line: the hedge counters of both sites
+/// (`v4flash_core::hedge`: Engram row gathers, expert weight-plane reads), deltas since the last line.
+const HEDGE_LOG_STEPS: u64 = 1000;
+fn log_hedges(step: u64) {
+    static LAST: std::sync::Mutex<([u64; 7], [u64; 7])> = std::sync::Mutex::new(([0; 7], [0; 7]));
+    if step % HEDGE_LOG_STEPS != 0 {
+        return;
+    }
+    let (e, x) = (v4flash_core::hedge::ENGRAM.snapshot(), v4flash_core::hedge::EXPERT.snapshot());
+    let Ok(mut last) = LAST.lock() else { return };
+    let d = |a: [u64; 7], b: [u64; 7]| -> [u64; 7] { std::array::from_fn(|i| a[i].saturating_sub(b[i])) };
+    let (de, dx) = (d(e, last.0), d(x, last.1));
+    *last = (e, x);
+    if de[1] == 0 && dx[1] == 0 && de[5] == 0 && dx[5] == 0 {
+        return;
+    }
+    tracing::info!(steps = HEDGE_LOG_STEPS, engram_calls = de[0], engram_fired = de[1], engram_chunks = de[2], engram_won_primary = de[3],
+        engram_won_mirror = de[4], engram_rescued = de[5], engram_cap_skips = de[6], expert_calls = dx[0], expert_fired = dx[1],
+        expert_won_primary = dx[3], expert_won_mirror = dx[4], expert_rescued = dx[5], expert_cap_skips = dx[6],
+        mirror_shards_mismatched = v4flash_core::mirror_check::counters().1, "b1 hedged reads");
 }
 
 /// The image spans of the saved prefix `[0, n)`. A cut that straddles an image
@@ -2674,6 +3082,28 @@ fn restore_candidates<H: PartialEq, D>(session: Option<(usize, H, D)>, walk: Opt
         (Some(a), Some(b)) if a.0 >= b.0 => vec![a, b],
         (Some(a), Some(b)) => vec![b, a],
         (a, b) => a.into_iter().chain(b).collect(),
+    }
+}
+
+#[cfg(test)]
+mod long_job_tests {
+    use super::long_job;
+
+    #[test]
+    fn long_is_strictly_more_tokens_and_zero_is_never() {
+        // The production value (4096) and the code default (16384): the boundary job is NOT long.
+        assert!(!long_job(4096, 4096));
+        assert!(long_job(4097, 4096));
+        assert!(!long_job(16384, 16384));
+        assert!(long_job(16385, 16384));
+        assert!(!long_job(1 << 30, 0), "0 = never");
+        assert!(!long_job(0, 1));
+    }
+
+    #[test]
+    fn the_knob_is_live() {
+        assert!(crate::knobs::LONG_PREFILL_TOKENS.live);
+        assert_eq!(crate::knobs::LONG_PREFILL_TOKENS.kind.parse("8192"), Some(8192));
     }
 }
 
@@ -2771,9 +3201,18 @@ fn emit(state: &WorkerState, s: &mut Stream, tok: i32) -> bool {
         return true; // the stop is decided by the caller; nothing to emit
     }
     if tok == TOK_THINK_BEGIN { s.in_think = true; return true; }
-    if tok == TOK_THINK_END { s.in_think = false; return true; }
-    let Some(bytes) = state.vocab.token_text(tok) else { return true };
-    let raw = gpt2_decode_token(bytes, &state.byte_decoder);
+    let raw = if tok == TOK_THINK_END {
+        // The token's bytes are suppressed, but the consumer is told WHERE the
+        // reasoning ended (an empty non-reasoning chunk): the reference output
+        // parser drops the newlines right before `</think>`, which
+        // `dsml::OutputSplitter` can only do knowing the reasoning closed.
+        let was_thinking = std::mem::replace(&mut s.in_think, false);
+        if !was_thinking { return true; }
+        Vec::new()
+    } else {
+        let Some(bytes) = state.vocab.token_text(tok) else { return true };
+        gpt2_decode_token(bytes, &state.byte_decoder)
+    };
     match s.tx.try_send(WorkerEvent::Chunk { token_id: tok, bytes: raw, reasoning: s.in_think }) {
         Ok(()) => { s.send_failures = 0; true }
         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -2917,7 +3356,12 @@ fn gather_engram_table(
     let mut out = vec![0f32; b * ein];
     let flat: Vec<i64> = live.iter().flat_map(|(_, h)| h[li]).collect();
     let mut tmp = vec![0f32; live.len() * ein];
-    ec.tables[li].gather(&ec.st, &flat, &mut tmp, engram_threads())?;
+    // HEDGED (`V41_ENGRAM_HEDGE_MS`, live, 0 = off): row misses the primary (E100) has not answered within the deadline
+    // are re-read from the mirror copy, first answer wins (same bytes: bit-identical rows). Off: the plain gather.
+    match knobs::ENGRAM_HEDGE_MS.get() {
+        0 => ec.tables[li].gather(&ec.st, &flat, &mut tmp, engram_threads())?,
+        ms => ec.tables[li].gather_hedged(&ec.st, &flat, &mut tmp, engram_threads(), Some(std::time::Duration::from_millis(ms)))?,
+    }
     for (k, (r, _)) in live.iter().enumerate() {
         out[r * ein..(r + 1) * ein].copy_from_slice(&tmp[k * ein..(k + 1) * ein]);
     }
@@ -3033,5 +3477,71 @@ mod engram_ahead_tests {
         check(&rows, 2500, 3300);
         // The partly consumed block counts only its unconsumed rest.
         assert_eq!(ahead.cached_rows(), 700);
+    }
+}
+
+/// The phase decision (`next_phase`, docs/v41/MS_PREFILL_PREEMPT_DESIGN.md sec 6).
+#[cfg(test)]
+mod next_phase_tests {
+    use super::*;
+    use std::time::Duration as D;
+
+    fn snap() -> PhaseSnap {
+        PhaseSnap {
+            phase: Phase::Decode, in_phase: D::from_secs(3), interrupt: None, since_interrupt_end: None,
+            have_pf: true, have_dec: true, fresh: true, starved: false, hold: false,
+            budget_prefill: D::from_secs(120), budget_decode: D::from_secs(30),
+            preempt: true, gap: D::from_secs(2), cap: D::from_secs(10),
+        }
+    }
+
+    #[test]
+    fn preempts_decode_for_fresh_work_only_after_the_gap() {
+        assert_eq!(next_phase(&snap()), (Phase::Prefill, Reason::Preempt, true), "fresh work, no previous interrupt");
+        let s = PhaseSnap { since_interrupt_end: Some(D::from_millis(500)), ..snap() };
+        assert_eq!(next_phase(&s), (Phase::Decode, Reason::Keep, false), "inside the gap");
+        let s = PhaseSnap { since_interrupt_end: Some(D::from_secs(3)), ..snap() };
+        assert_eq!(next_phase(&s).1, Reason::Preempt);
+        let s = PhaseSnap { fresh: false, ..snap() };
+        assert_eq!(next_phase(&s), (Phase::Decode, Reason::Keep, false), "continuing work waits for the budget");
+        let s = PhaseSnap { preempt: false, ..snap() };
+        assert_eq!(next_phase(&s), (Phase::Decode, Reason::Keep, false), "off: today's bursts");
+        // A decode phase that just began after a NORMAL prefill phase: no interrupt before the gap (review r3 MINOR-1).
+        let s = PhaseSnap { in_phase: D::from_millis(500), ..snap() };
+        assert_eq!(next_phase(&s), (Phase::Decode, Reason::Keep, false), "gap after any prefill phase");
+    }
+
+    #[test]
+    fn interrupt_ends_on_no_fresh_work_or_the_cap_never_under_a_hold() {
+        let s = PhaseSnap { phase: Phase::Prefill, interrupt: Some(D::from_secs(3)), in_phase: D::from_secs(3), ..snap() };
+        assert_eq!(next_phase(&s), (Phase::Prefill, Reason::Keep, true));
+        let s2 = PhaseSnap { fresh: false, ..s };
+        assert_eq!(next_phase(&s2), (Phase::Decode, Reason::InterruptEnd, false));
+        let s3 = PhaseSnap { interrupt: Some(D::from_secs(11)), ..s };
+        assert_eq!(next_phase(&s3), (Phase::Decode, Reason::InterruptCap, false));
+        // An open (layer-outer) window holds the interrupt past both.
+        assert_eq!(next_phase(&PhaseSnap { hold: true, ..s2 }), (Phase::Prefill, Reason::Hold, true));
+        assert_eq!(next_phase(&PhaseSnap { hold: true, ..s3 }), (Phase::Prefill, Reason::Hold, true));
+        // No prefill work left at all: back to decode, an interrupt end.
+        assert_eq!(next_phase(&PhaseSnap { have_pf: false, ..s }), (Phase::Decode, Reason::InterruptEnd, false));
+    }
+
+    #[test]
+    fn other_exits_clear_the_interrupt() {
+        let s = PhaseSnap { phase: Phase::Prefill, interrupt: Some(D::from_secs(1)), ..snap() };
+        assert_eq!(next_phase(&PhaseSnap { starved: true, ..s }), (Phase::Prefill, Reason::Starved, false), "starvation: a normal phase");
+        assert_eq!(next_phase(&PhaseSnap { have_dec: false, ..s }), (Phase::Prefill, Reason::NoWork, false), "no stream to resume");
+    }
+
+    #[test]
+    fn budgets_and_the_hold_as_today() {
+        let s = PhaseSnap { fresh: false, in_phase: D::from_secs(31), ..snap() };
+        assert_eq!(next_phase(&s), (Phase::Prefill, Reason::Budget, false));
+        let p = PhaseSnap { phase: Phase::Prefill, in_phase: D::from_secs(121), ..snap() };
+        assert_eq!(next_phase(&p), (Phase::Decode, Reason::Budget, false));
+        assert_eq!(next_phase(&PhaseSnap { hold: true, ..p }), (Phase::Prefill, Reason::Hold, false), "an open window is never cut");
+        assert_eq!(next_phase(&PhaseSnap { starved: true, ..s }), (Phase::Prefill, Reason::Starved, false));
+        assert_eq!(next_phase(&PhaseSnap { have_pf: false, have_dec: false, ..s }).1, Reason::Idle);
+        assert_eq!(next_phase(&PhaseSnap { have_dec: false, ..s }), (Phase::Prefill, Reason::NoWork, false));
     }
 }

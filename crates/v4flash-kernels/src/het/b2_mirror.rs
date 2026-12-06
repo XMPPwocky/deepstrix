@@ -817,7 +817,30 @@ pub struct PinLedger {
     /// 2 * headroom` and nothing released: after a prefill band, a restore, a
     /// reconnect). A newcomer that cannot reach it is the next thing released.
     watermark: u32,
+    /// Per `layer * NE + e`: `steps + 1` when the admission gate last REFUSED
+    /// it (`admission_decide`); 0 = never, or admitted since. Second chance
+    /// (`V41_SUB_ADMIT_SECOND`) and the repeat-refusal count read it.
+    refused: Vec<u32>,
 }
+
+/// What `PinLedger::admission_decide` did with a displaced want.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Its count, this want included, reaches the bar (or the gate is inert).
+    Count,
+    /// Below the bar, admitted for its routing weight (`V41_SUB_ADMIT_WEIGHT`).
+    Weight,
+    /// Below the bar, admitted because an EARLIER step refused it within the
+    /// window (`V41_SUB_ADMIT_SECOND`).
+    Second,
+    /// Refused. `first` = the first refusal of this expert in this step;
+    /// `repeat` = an earlier step within the window refused it too.
+    Refused { first: bool, repeat: bool },
+}
+
+/// The repeat-refusal window (steps) the trace counts with when
+/// `V41_SUB_ADMIT_SECOND` is 0.
+pub const GATE_REPEAT_WINDOW: u32 = 64;
 
 impl Default for PinLedger {
     fn default() -> Self {
@@ -842,6 +865,7 @@ impl PinLedger {
             released_unused: 0,
             prefill_released: Vec::new(),
             watermark: 0,
+            refused: vec![0; LAYERS * NE],
         }
     }
 
@@ -1081,6 +1105,53 @@ impl PinLedger {
     pub fn admission_passes(&self, layer: u32, e: u32, weight: u32) -> bool {
         let (l, e) = (layer as usize, e as usize);
         !self.by_wants || l >= LAYERS || e >= NE || self.counts[l * NE + e].saturating_add(weight) >= self.watermark
+    }
+
+    /// `admission_passes` with the three live openings, and the refusal stamp:
+    /// * `frac` (`V41_SUB_ADMIT_FRAC`, 0..=1): the bar is `ceil(watermark *
+    ///   frac)`; 1 = the watermark, 0 = everything passes;
+    /// * `w_min` (`V41_SUB_ADMIT_WEIGHT`; 0 = off): a displaced want whose
+    ///   routing weight `est_w` is at least `w_min` is admitted below the bar: a
+    ///   swap there moves the most of the row's output. `est_w` is the caller's
+    ///   estimate on the scale of the row's final weights (they sum to 1);
+    /// * `second` (`V41_SUB_ADMIT_SECOND`, steps; 0 = off): a want refused in an
+    ///   EARLIER step at most `second` steps ago is admitted below the bar. The
+    ///   other rows and the other lane of ONE step are not a second want.
+    /// An admission below the bar is still the coldest thing box 2 holds: the
+    /// next release lets it go unless its count has grown by then.
+    pub fn admission_decide(&mut self, layer: u32, e: u32, weight: u32, est_w: f32, frac: f64, w_min: f64, second: u32) -> Admission {
+        let (l, e) = (layer as usize, e as usize);
+        if !self.by_wants || l >= LAYERS || e >= NE {
+            return Admission::Count;
+        }
+        let k = l * NE + e;
+        let bar = (self.watermark as f64 * frac.clamp(0.0, 1.0)).ceil() as u32;
+        if self.counts[k].saturating_add(weight) >= bar {
+            self.refused[k] = 0;
+            return Admission::Count;
+        }
+        if w_min > 0.0 {
+            assert!((0.0..=1.0 + 1e-3).contains(&est_w), "admission weight estimate {est_w} is not a routing weight");
+            if est_w as f64 >= w_min {
+                self.refused[k] = 0;
+                return Admission::Weight;
+            }
+        }
+        let now = self.steps.wrapping_add(1);
+        let prev = self.refused[k];
+        let window = if second > 0 { second } else { GATE_REPEAT_WINDOW };
+        let repeat = prev != 0 && prev != now && now.wrapping_sub(prev) <= window;
+        if second > 0 && repeat {
+            self.refused[k] = 0;
+            return Admission::Second;
+        }
+        self.refused[k] = now;
+        Admission::Refused { first: prev != now, repeat }
+    }
+
+    /// The admission watermark (trace).
+    pub fn watermark(&self) -> u32 {
+        self.watermark
     }
 
     /// RELEASE the `n` coldest held experts (all, if fewer are held), ranked
@@ -1505,16 +1576,57 @@ static N_ADMIT_GATED: AtomicU64 = AtomicU64::new(0);
 
 /// Admit a displaced box-2 want of `(layer, e)` at rank weight `weight`
 /// (`N_EXPERT_USED - rank`)? True unless the gate is on, pinning is active,
-/// and it would not outlast the last release. Counts refusals.
-pub fn admit_passes(layer: u32, e: u32, weight: u32) -> bool {
+/// and it would not outlast the last release. Counts refusals. `est_w` = the
+/// displaced pick's routing weight (`V41_SUB_ADMIT_WEIGHT`).
+pub fn admit_passes(layer: u32, e: u32, weight: u32, est_w: f32) -> bool {
     if !admit_gate_on() || !pin_active() {
         return true;
     }
-    let ok = LEDGER.lock().unwrap_or_else(|p| p.into_inner()).admission_passes(layer, e, weight);
-    if !ok {
-        N_ADMIT_GATED.fetch_add(1, Ordering::Relaxed);
+    let d = LEDGER.lock().unwrap_or_else(|p| p.into_inner()).admission_decide(
+        layer,
+        e,
+        weight,
+        est_w,
+        crate::knobs::SUB_ADMIT_FRAC.f64(),
+        crate::knobs::SUB_ADMIT_WEIGHT.f64(),
+        crate::knobs::SUB_ADMIT_SECOND.get() as u32,
+    );
+    match d {
+        Admission::Count => true,
+        Admission::Weight => {
+            N_ADMIT_WEIGHT.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Admission::Second => {
+            N_ADMIT_SECOND.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Admission::Refused { first, repeat } => {
+            N_ADMIT_GATED.fetch_add(1, Ordering::Relaxed);
+            N_GATED_DISTINCT.fetch_add(first as u64, Ordering::Relaxed);
+            N_GATED_REPEAT.fetch_add(repeat as u64, Ordering::Relaxed);
+            false
+        }
     }
-    ok
+}
+
+static N_ADMIT_WEIGHT: AtomicU64 = AtomicU64::new(0);
+static N_ADMIT_SECOND: AtomicU64 = AtomicU64::new(0);
+static N_GATED_DISTINCT: AtomicU64 = AtomicU64::new(0);
+static N_GATED_REPEAT: AtomicU64 = AtomicU64::new(0);
+
+/// Since the last call: `(distinct experts refused per step, summed; of those,
+/// refused in an earlier step within the window too; admissions below the bar
+/// by weight; by second chance)`, and the watermark now.
+pub fn take_admit_gate_stats() -> (u64, u64, u64, u64, u32) {
+    let bar = if admit_gate_on() && pin_active() { LEDGER.lock().unwrap_or_else(|p| p.into_inner()).watermark() } else { 0 };
+    (
+        N_GATED_DISTINCT.swap(0, Ordering::Relaxed),
+        N_GATED_REPEAT.swap(0, Ordering::Relaxed),
+        N_ADMIT_WEIGHT.swap(0, Ordering::Relaxed),
+        N_ADMIT_SECOND.swap(0, Ordering::Relaxed),
+        bar,
+    )
 }
 
 /// Admission CANDIDATES the gate refused since the last call: one per (row,
@@ -1551,8 +1663,8 @@ pub fn wants_for_box2(router: &[i32], is_box2: impl Fn(u32) -> bool) -> Vec<i32>
 
 #[derive(Default)]
 struct Deferred {
-    /// `(row position, layer, expert, rank weight)`: a displaced box-2 want.
-    admits: Vec<(i32, u32, u32, u32)>,
+    /// `(row position, layer, expert, rank weight, routing weight)`: a displaced box-2 want.
+    admits: Vec<(i32, u32, u32, u32, f32)>,
     /// `(row position, layer, expert)`: a router pick for box 1's hot set.
     hot: Vec<(i32, u32, u32)>,
     /// `(row position, layer, the row's sent picks, the router's own)`, `[nu]`.
@@ -1592,8 +1704,8 @@ pub fn defer_on() -> bool {
     DEFER_ON.load(Ordering::Relaxed)
 }
 
-pub fn defer_admit(pos: i32, layer: u32, e: u32, rank_w: u32) {
-    DEFER.lock().unwrap_or_else(|p| p.into_inner()).admits.push((pos, layer, e, rank_w));
+pub fn defer_admit(pos: i32, layer: u32, e: u32, rank_w: u32, est_w: f32) {
+    DEFER.lock().unwrap_or_else(|p| p.into_inner()).admits.push((pos, layer, e, rank_w, est_w));
 }
 
 pub fn defer_hot(pos: i32, layer: u32, e: u32) {
@@ -1665,9 +1777,9 @@ pub fn defer_flush(lo: i32, hi: i32) {
         super::expert_pager::hot_set::note_pick(layer as usize, e);
     }
     let mut words: Vec<u32> = Vec::new();
-    for &(_, layer, e, rank_w) in &kept.admits {
+    for &(_, layer, e, rank_w, est_w) in &kept.admits {
         let w = (layer << 16) | e;
-        if !words.contains(&w) && resident(layer as i32, e) == Some(false) && admit_passes(layer, e, rank_w) {
+        if !words.contains(&w) && resident(layer as i32, e) == Some(false) && admit_passes(layer, e, rank_w, est_w) {
             words.push(w);
         }
     }
@@ -3102,6 +3214,56 @@ pub(crate) mod tests {
         assert!(g.admission_passes(1, 20, 1));
     }
 
+    /// `admission_decide`: at frac 1 with both openings off it is
+    /// `admission_passes`; frac scales the bar; the weight opening admits a
+    /// heavy want below the bar; second chance admits a want an EARLIER
+    /// step refused inside the window, never a second row of the same step.
+    #[test]
+    fn admission_decide_openings() {
+        let mk = || {
+            let mut g = PinLedger::new();
+            g.by_wants = true;
+            g.watermark = 40;
+            g
+        };
+        // Defaults == admission_passes, for every weight and a few counts.
+        for c in [0u32, 10, 34, 36, 39, 40, 90] {
+            for w in 1..=6u32 {
+                let mut g = mk();
+                g.counts[NE + 9] = c;
+                let pass = g.admission_passes(1, 9, w);
+                assert_eq!(matches!(g.admission_decide(1, 9, w, 0.9, 1.0, 0.0, 0), Admission::Count), pass, "count {c} weight {w}");
+            }
+        }
+        // frac: bar = ceil(40 * 0.25) = 10; 0 opens the gate.
+        let mut g = mk();
+        g.counts[NE + 9] = 8;
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 0.25, 0.0, 0), Admission::Refused { first: true, repeat: false });
+        assert_eq!(g.admission_decide(1, 9, 2, 0.0, 0.25, 0.0, 0), Admission::Count);
+        assert_eq!(mk().admission_decide(1, 9, 1, 0.0, 0.0, 0.0, 0), Admission::Count);
+        // weight: at or above the threshold.
+        assert_eq!(mk().admission_decide(1, 9, 1, 0.20, 1.0, 0.20, 0), Admission::Weight);
+        assert_eq!(mk().admission_decide(1, 9, 4, 0.19, 1.0, 0.20, 0), Admission::Refused { first: true, repeat: false });
+        // second chance, window 8 steps.
+        let mut g = mk();
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 8), Admission::Refused { first: true, repeat: false });
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 8), Admission::Refused { first: false, repeat: false }, "same step: not a second want");
+        g.steps += 8;
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 8), Admission::Second);
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 8), Admission::Refused { first: true, repeat: false }, "the stamp was cleared");
+        g.steps += 9;
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 8), Admission::Refused { first: true, repeat: false }, "outside the window");
+        // Off: the repeat is only counted (trace window).
+        let mut g = mk();
+        let _ = g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 0);
+        g.steps += GATE_REPEAT_WINDOW;
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 0), Admission::Refused { first: true, repeat: true });
+        // Inert without by_wants.
+        let mut g = mk();
+        g.by_wants = false;
+        assert_eq!(g.admission_decide(1, 9, 1, 0.0, 1.0, 0.0, 0), Admission::Count);
+    }
+
     /// The watermark holds on the steps between releases (est between the
     /// release target and the trigger) and halves with the counts.
     #[test]
@@ -3165,7 +3327,7 @@ pub(crate) mod tests {
         assert!(defer_wants(5, &sent, Some(&sent)));
         assert!(!defer_wants(5, &sent[..nu], None), "rows vs positions mismatch: applied now");
         for p in 100..104 {
-            defer_admit(p, 5, 7 + p as u32, 6);
+            defer_admit(p, 5, 7 + p as u32, 6, 0.0);
             defer_hot(p, 5, 9);
         }
         set_row_positions(&[]);

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use color_eyre::eyre::{self, eyre};
 use v4flash_core::{gguf::GgufType, V41HfWeights, WeightSrc};
-use v4flash_hip::{Device, DeviceBuffer, PinnedBuffer, Stream};
+use v4flash_hip::{Device, DeviceBuffer, Event, PinnedBuffer, Stream};
 
 use crate::config::{N_EMBD, N_EXPERT, N_FF_EXP};
 use crate::model_weights::RoutedExpertWeights;
@@ -120,11 +120,15 @@ struct Residency {
     /// way (`ShardPool::last_use` + `tick`).
     last_use: Vec<u64>,
     tick: u64,
+    /// Per slot: how many IN-FLIGHT MoE dispatches still read it (`ExpertPager::pin_inflight`, prefill
+    /// layer-outer pass with `V41_PREFILL_PIN_INFLIGHT`). The victim search skips a pinned slot, which is what lets a
+    /// prefill `ensure` page without first draining the other lane's MoE.
+    pinned: Vec<u16>,
 }
 
 impl Residency {
     fn new(n_slots: usize) -> Self {
-        Residency { slot_of: SlotOf::new(), slot_key: vec![None; n_slots], last_use: vec![0; n_slots], tick: 0 }
+        Residency { slot_of: SlotOf::new(), slot_key: vec![None; n_slots], last_use: vec![0; n_slots], tick: 0, pinned: vec![0; n_slots] }
     }
 
     #[inline]
@@ -144,6 +148,9 @@ impl Residency {
         for sl in range {
             if sl >= self.last_use.len() {
                 break;
+            }
+            if self.pinned.get(sl).is_some_and(|&p| p > 0) {
+                continue;
             }
             let t = self.last_use[sl];
             if best.is_none_or(|(bt, _)| t < bt) {
@@ -197,6 +204,67 @@ impl Residency {
         Ok(slot)
     }
 
+    /// As `claim`, but the victim search also skips slots `skip` names (pinned slots are always skipped); with no
+    /// eligible victim it falls back to the plain claim (design rev 3, 2.4: a LATE prefill read must not evict decode's
+    /// hot-set-owned slots unless nothing else is left). Returns (slot, evicted key).
+    fn claim_skipping(&mut self, key: (i32, u32), lo: usize, hi: usize, call_tick: u64, skip: &dyn Fn((i32, u32)) -> bool) -> eyre::Result<(u32, Option<(i32, u32)>)> {
+        let hi = hi.min(self.slot_key.len());
+        if let Some(sl) = (lo..hi).find(|&sl| self.slot_key[sl].is_none()) {
+            self.slot_of.insert(key, sl as u32);
+            self.slot_key[sl] = Some(key);
+            self.touch(sl as u32);
+            return Ok((sl as u32, None));
+        }
+        let mut best: Option<(u64, usize)> = None;
+        for sl in lo..hi {
+            if self.pinned.get(sl).is_some_and(|&p| p > 0) || self.last_use[sl] > call_tick {
+                continue;
+            }
+            if self.slot_key[sl].is_some_and(|k| skip(k)) {
+                continue;
+            }
+            let t = self.last_use[sl];
+            if best.is_none_or(|(bt, _)| t < bt) {
+                best = Some((t, sl));
+            }
+        }
+        match best {
+            Some((_, sl)) => {
+                let old = self.slot_key[sl].take();
+                if let Some(o) = old {
+                    self.slot_of.remove(&o);
+                }
+                self.slot_of.insert(key, sl as u32);
+                self.slot_key[sl] = Some(key);
+                self.touch(sl as u32);
+                Ok((sl as u32, old))
+            }
+            None => {
+                let old_keys: Vec<Option<(i32, u32)>> = self.slot_key.clone();
+                let slot = self.claim(key, lo, hi, call_tick)?;
+                Ok((slot, old_keys[slot as usize].filter(|&k| k != key)))
+            }
+        }
+    }
+
+    /// `lru_victim` that also skips slots holding a key `skip` names; `None` when every candidate is skipped.
+    fn lru_victim_skipping(&self, range: std::ops::Range<usize>, skip: &dyn Fn((i32, u32)) -> bool) -> Option<u32> {
+        let mut best: Option<(u64, u32)> = None;
+        for sl in range {
+            if sl >= self.last_use.len() {
+                break;
+            }
+            if self.pinned.get(sl).is_some_and(|&p| p > 0) || self.slot_key[sl].is_some_and(|k| skip(k)) {
+                continue;
+            }
+            let t = self.last_use[sl];
+            if best.is_none_or(|(bt, _)| t < bt) {
+                best = Some((t, sl as u32));
+            }
+        }
+        best.map(|(_, sl)| sl)
+    }
+
     /// Undo a `claim` whose bytes never landed: the key stops resolving and the
     /// slot is free again (stamp 0, so it is reused first; its contents are
     /// undefined, possibly half-written).
@@ -236,6 +304,60 @@ impl Residency {
 struct Claims {
     pending: Vec<(u32, u32)>,
     landed: usize,
+}
+
+/// A pinned stage set (gate / up / down in HF layout, per-role sizes ~19 MB) moved between the pager and a LATE reader
+/// thread. Exactly one side owns it at a time (it travels inside a job and comes back inside the result), so moving the
+/// host pointers across threads is sound.
+struct LateStage([PinnedBuffer<u8>; 3]);
+unsafe impl Send for LateStage {}
+
+struct LateJob {
+    layer: i32,
+    id: u32,
+    stage: LateStage,
+}
+
+struct LateDone {
+    layer: i32,
+    id: u32,
+    stage: LateStage,
+    ok: Result<(), String>,
+}
+
+type LateQueue = std::sync::Arc<(std::sync::Mutex<(std::collections::VecDeque<LateJob>, usize)>, std::sync::Condvar)>;
+
+/// Box-1 LATE reads (docs/v41/PREFILL_COLD_ASYNC_DESIGN.md rev 3, 2.3): a prefill cold pick given to box 1 is read by
+/// these threads while the hub keeps going; `ExpertPager::late_join` lands it before the unit's late MoE pass.
+struct LateReader {
+    /// Queued jobs + the number popped and still reading; the condvar wakes readers (and `late_cancel_all`).
+    queue: LateQueue,
+    /// Reader threads alive (a reader whose HF handle failed to open exits): 0 -> `late_on()` is false.
+    live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    rx: std::sync::mpsc::Receiver<LateDone>,
+    free: Vec<LateStage>,
+    /// The in-flight registry: (layer, id) queued or reading or read-but-not-joined.
+    inflight: std::collections::HashSet<(i32, u32)>,
+    done: HashMap<(i32, u32), LateDone>,
+    /// Stages whose repack is queued on the repack stream, with the event that frees them.
+    busy: std::collections::VecDeque<(Event, Vec<LateStage>)>,
+    spare_events: Vec<Event>,
+    sizes: [usize; 3],
+    /// Totals since start: reads queued / refused for want of a stage / joined (landed) / already resident at the join /
+    /// synchronous fallbacks / late claims that evicted a hot-set-OWNED slot / join wait (ns).
+    queued: u64,
+    refused: u64,
+    landed: u64,
+    resident: u64,
+    fallback: u64,
+    owned_evict: u64,
+    join_wait_ns: u64,
+    /// Per LANE: the late pass's PRIVATE remap (late id -> -(slot+1), every other id 0), its pinned upload stage and
+    /// the event of its last upload (the stage is rewritten only after it). Never the shared `remap` / `remap_dev`,
+    /// which every `ensure` rebuilds (design rev 3, 2.2 step 2).
+    remap_dev: [DeviceBuffer<i32>; 2],
+    remap_stage: [PinnedBuffer<i32>; 2],
+    remap_ev: [Option<Event>; 2],
 }
 
 pub struct ExpertPager {
@@ -327,6 +449,16 @@ pub struct ExpertPager {
     /// prefill's paging hid inside `decode_misses`, making the window path and
     /// the unified path impossible to compare. Set around a prefill `ensure`.
     count_as_prefill: bool,
+    /// The rows of the running `ensure` are PREFILL rows (set by the prefill driver around its `ensure`; the row kind,
+    /// not `count_as_prefill`). With `V41_B1_PROTECT_OWNED` their misses claim slots skipping box 1's OWNED set
+    /// (`hot_set::box1_owns`), falling back to the plain LRU only when nothing else is evictable.
+    prefill_rows: bool,
+    /// Owned slots a protected claim still evicted (the fallback), since start.
+    protect_owned_fallback: u64,
+    /// Wall time inside `ensure` (the hub thread blocked on box-1 residency: hits' bookkeeping, misses' reads and
+    /// uploads), by `count_as_prefill`.
+    prefill_ensure_ns: u64,
+    decode_ensure_ns: u64,
     /// SCAN REGION: while set, `ensure` may only take slots from `[lo, hi)`.
     ///
     /// Prefill is a scan, not a reuse workload: one 1024-token chunk touches
@@ -470,6 +602,11 @@ pub struct ExpertPager {
     prefetch: Option<Prefetcher>,
     readahead: Option<Readahead>,
     repack_stream: Option<Stream>,
+    /// In-flight MoE slot pins (`pin_inflight`): a ring of iGPU events, each with the slots its dispatch reads.
+    inflight_ring: Vec<Event>,
+    inflight_next: usize,
+    inflight_sets: std::collections::VecDeque<(usize, Vec<u32>)>,
+    late: Option<LateReader>,
     pub decode_repack_gpu_ns: u64,
 }
 
@@ -607,6 +744,8 @@ pub mod hot_set {
     static STATE: [std::sync::atomic::AtomicU8; NL * NE] = [const { std::sync::atomic::AtomicU8::new(0) }; NL * NE];
     /// Any STATE entry is B2Head or Rep (cheap gate for the KEEP predicate).
     static KEEP_ANY: AtomicBool = AtomicBool::new(false);
+    /// Any STATE entry is Rep (the route's gate for the leg choice, design 3.1).
+    static REP_ANY: AtomicBool = AtomicBool::new(false);
     /// The last refresh ran `interleave`.
     static IL_ACTIVE: AtomicBool = AtomicBool::new(false);
     /// Design 2.4: back on `top` after an interleave. Per layer: a returning
@@ -650,6 +789,54 @@ pub mod hot_set {
     #[inline]
     pub fn keep(layer: i32, e: u32) -> bool {
         KEEP_ANY.load(Relaxed) && state(layer, e).keep()
+    }
+    /// Is any id replicated (the route's cheap gate)?
+    #[inline]
+    pub fn rep_any() -> bool {
+        REP_ANY.load(Relaxed)
+    }
+    /// Is `(layer, e)` replicated (resident on both boxes; the route picks the leg)?
+    #[inline]
+    pub fn rep(layer: i32, e: u32) -> bool {
+        REP_ANY.load(Relaxed) && state(layer, e) == Side::Rep
+    }
+    /// Replicated decode picks (distinct per lane-layer) routed to box 1 / box 2, since the start.
+    static REP_B1: AtomicU64 = AtomicU64::new(0);
+    static REP_B2: AtomicU64 = AtomicU64::new(0);
+    #[inline]
+    pub fn note_rep(on_box2: bool) {
+        if on_box2 { &REP_B2 } else { &REP_B1 }.fetch_add(1, Relaxed);
+    }
+    /// (replicated picks served by box 1, by box 2).
+    pub fn rep_totals() -> (u64, u64) {
+        (REP_B1.load(Relaxed), REP_B2.load(Relaxed))
+    }
+    /// The leg choice's cost model from the live `V41_B1_HOT_LEG_*` knobs.
+    pub fn leg_costs() -> super::super::hot_split::LegCosts {
+        use crate::knobs as k;
+        let mut c = super::super::hot_split::LegCosts::default();
+        c.ig0 = k::B1_HOT_LEG_IG0.f64();
+        c.ig_d = k::B1_HOT_LEG_IG_D.f64();
+        c.ig_n = k::B1_HOT_LEG_IG_N.f64();
+        c.ig_b = k::B1_HOT_LEG_IG_B.f64();
+        c.s0_us = k::B1_HOT_LEG_S0_US.f64();
+        c.s_d_us = k::B1_HOT_LEG_SD_US.f64();
+        c.s_b_us = k::B1_HOT_LEG_SB_US.f64();
+        let add = k::B1_HOT_LEG_LINK_ADD_US.f64();
+        for l in c.link_us.iter_mut() {
+            *l += add;
+        }
+        c.open_ms = k::B1_HOT_LEG_OPEN_MS.f64();
+        c
+    }
+    /// `V41_B1_HOT_REP_LEG`.
+    pub fn rep_leg() -> super::super::hot_split::RepLeg {
+        use super::super::hot_split::RepLeg;
+        match crate::knobs::B1_HOT_REP_LEG.pick() {
+            1 => RepLeg::Box1,
+            2 => RepLeg::Box2,
+            _ => RepLeg::Cost,
+        }
     }
     /// Holder-fallback picks (design 3.2): served by box 1 / by box 2 instead
     /// of their home, since the start.
@@ -696,6 +883,39 @@ pub mod hot_set {
     /// the front of the queue.
     pub fn requeue_prewarm(layer: i32, e: u32) {
         PREWARM.lock().unwrap_or_else(|p| p.into_inner()).push_front((layer, e));
+    }
+    /// `V41_B1_REWARM_AFTER_PREFILL`: box 1's owned experts a prefill burst evicted, re-read in the background. Its OWN
+    /// queue, LOWER priority than the refresh newcomers (`PREWARM`): the hub drains it only with what a step's
+    /// `V41_B1_HOT_PREWARM_STEP` budget leaves after them. Capped at `REWARM_MAX`.
+    static REWARM: std::sync::Mutex<std::collections::VecDeque<(i32, u32)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+    pub const REWARM_MAX: usize = 4096;
+    /// Replace the rewarm queue with `ids` (in order; the newest burst's list supersedes an older one), at most
+    /// `REWARM_MAX`. Returns the ids queued.
+    pub fn set_rewarm(ids: &[(i32, u32)]) -> usize {
+        let mut g = REWARM.lock().unwrap_or_else(|p| p.into_inner());
+        g.clear();
+        g.extend(ids.iter().copied().take(REWARM_MAX));
+        g.len()
+    }
+    /// Up to `n` rewarm ids, re-checked at take time: an id box 1 no longer owns (a refresh moved it) is dropped
+    /// (residency is re-checked by `prefetch_now`).
+    pub fn take_rewarm(n: usize) -> Vec<(i32, u32)> {
+        let mut g = REWARM.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let Some(k) = g.pop_front() else { break };
+            if box1_owns(k.0, k.1) == Some(true) {
+                out.push(k);
+            }
+        }
+        out
+    }
+    /// A rewarm read the prefetcher could not take (in-flight cap): back to the front.
+    pub fn requeue_rewarm(layer: i32, e: u32) {
+        REWARM.lock().unwrap_or_else(|p| p.into_inner()).push_front((layer, e));
+    }
+    pub fn rewarm_queued() -> usize {
+        REWARM.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
     /// The pin ledger's "box 2 no longer owns it" (stale / lost): today's
     /// `!partition_box2` (the hash split before warm-up included), less the
@@ -966,6 +1186,7 @@ pub mod hot_set {
             push_prewarm(prewarm);
         }
         KEEP_ANY.store(false, Relaxed);
+        REP_ANY.store(false, Relaxed);
         TOTAL.store(TOTAL.load(Relaxed) / 2, Relaxed);
         WARM.store(true, Relaxed);
         (owned, mass_sum / NL as f32, changed)
@@ -1001,7 +1222,7 @@ pub mod hot_set {
         };
         let warm = WARM.load(Relaxed);
         let (mut owned, mut changed, mut mass_sum) = (0usize, 0usize, 0f32);
-        let (mut share_sum, mut swaps, mut b1n, mut b2n, mut keep_n) = (0f64, 0u64, 0u64, 0u64, 0u64);
+        let (mut share_sum, mut swaps, mut b1n, mut b2n, mut keep_n, mut rep_n) = (0f64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let mut prewarm: Vec<(i32, u32)> = Vec::new();
         let mut counts = vec![0u32; NE];
         let mut prev = vec![Side::B2; NE];
@@ -1033,6 +1254,9 @@ pub mod hot_set {
                 if s.keep() {
                     keep_n += 1;
                 }
+                if s == Side::Rep {
+                    rep_n += 1;
+                }
                 if warm && s.box2_home() != prev[e].box2_home() {
                     MOVED_AT[l * NE + e].store(epoch, Relaxed);
                 }
@@ -1055,6 +1279,7 @@ pub mod hot_set {
         IL_STATS[3].store(b2n, Relaxed);
         IL_STATS[4].store(keep_n, Relaxed);
         KEEP_ANY.store(keep_n > 0, Relaxed);
+        REP_ANY.store(rep_n > 0, Relaxed);
         // Every interleave refresh: `keep_fill` dedups against held ids and the
         // queue, so this also re-queues grants that expired unpinned.
         KEEP_DIRTY.store(true, Relaxed);
@@ -1084,7 +1309,7 @@ pub mod hot_set {
         for r in RET_LAYER.iter() {
             r.store(false, Relaxed);
         }
-        for f in [&WARM, &KEEP_ANY, &IL_ACTIVE, &RETURNING, &KEEP_DIRTY] {
+        for f in [&WARM, &KEEP_ANY, &REP_ANY, &IL_ACTIVE, &RETURNING, &KEEP_DIRTY] {
             f.store(false, Relaxed);
         }
         TOTAL.store(0, Relaxed);
@@ -1219,6 +1444,42 @@ pub mod hot_set {
             refresh().unwrap();
             assert!(interleave_active());
             assert_eq!(keep_list().len(), NL * 20);
+            reset_for_test();
+        }
+
+        /// Design 3.1's gate: with `V41_B1_HOT_REP` > 0 an interleave refresh
+        /// makes ids replicated (box-1 resident, not box-2 home, KEEP) and
+        /// raises `rep_any`; back at 0 the next refresh clears it (the route's
+        /// leg choice is then never reached).
+        #[test]
+        fn rep_gate_follows_the_knob() {
+            let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            reset_for_test();
+            std::env::set_var("V41_B1_HOT_MIN_PICKS", "0");
+            std::env::set_var("V41_B1_HOT_PER_LAYER", "40");
+            crate::knobs::B1_HOT_B2HEAD.set("20");
+            crate::knobs::B1_HOT_POLICY.set("interleave");
+            crate::knobs::B1_HOT_MOVES.set("64");
+            let mut seed = 11u64;
+            feed(&mut seed, 0.0);
+            refresh().unwrap();
+            feed(&mut seed, 0.0);
+            refresh().unwrap();
+            assert!(interleave_active() && !rep_any());
+            crate::knobs::B1_HOT_REP.set("4");
+            feed(&mut seed, 0.0);
+            refresh().unwrap();
+            assert!(rep_any());
+            let reps: Vec<(i32, u32)> = (0..NL as i32).flat_map(|l| (0..NE as u32).map(move |e| (l, e))).filter(|&(l, e)| rep(l, e)).collect();
+            assert_eq!(reps.len(), NL * 4);
+            for &(l, e) in &reps {
+                assert_eq!(box1_owns(l, e), Some(true));
+                assert!(!super::super::partition_box2(l, e) && keep(l, e));
+            }
+            crate::knobs::B1_HOT_REP.set("0");
+            feed(&mut seed, 0.0);
+            refresh().unwrap();
+            assert!(!rep_any() && !rep(reps[0].0, reps[0].1));
             reset_for_test();
         }
 
@@ -1867,9 +2128,14 @@ impl ExpertPager {
             let slot = match self.res.slot_key.iter().enumerate().skip(lru_lo).find(|(_, k)| k.is_none()) {
                 Some((free, _)) => free as u32,
                 None => {
-                    let victim = self
-                        .res
-                        .lru_victim(lru_lo..self.n_slots as usize)
+                    // `V41_B1_PROTECT_OWNED`: an admitted prefetch skips box 1's owned slots too (plain LRU if only
+                    // owned slots are left).
+                    let range = lru_lo..self.n_slots as usize;
+                    let protected = crate::knobs::B1_PROTECT_OWNED.on()
+                        .then(|| self.res.lru_victim_skipping(range.clone(), &|k| hot_set::box1_owns(k.0, k.1) == Some(true)))
+                        .flatten();
+                    let victim = protected
+                        .or_else(|| self.res.lru_victim(range))
                         .ok_or_else(|| eyre!("expert pager: prefetch has no slot to evict"))?;
                     if let Some(old) = self.res.slot_key[victim as usize].take() {
                         self.res.slot_of.remove(&old);
@@ -2182,6 +2448,10 @@ impl ExpertPager {
             remap_stage_next: 0,
             cur_layer: 0,
             count_as_prefill: false,
+            prefill_rows: false,
+            protect_owned_fallback: 0,
+            prefill_ensure_ns: 0,
+            decode_ensure_ns: 0,
             scan_window: None,
             device: igpu,
             prefill_requests: 0,
@@ -2220,6 +2490,10 @@ impl ExpertPager {
             decode_repack_gpu_ns: 0,
             prefetch: None,
             readahead: None,
+            inflight_ring: Vec::new(),
+            inflight_next: 0,
+            inflight_sets: std::collections::VecDeque::new(),
+            late: None,
         })
     }
 
@@ -2295,6 +2569,28 @@ impl ExpertPager {
     }
 
     /// Count the next `ensure`'s requests/misses as PREFILL, not decode.
+    /// See `prefill_rows`.
+    pub fn set_prefill_rows(&mut self, v: bool) {
+        self.prefill_rows = v;
+    }
+
+    /// Owned slots protected prefill claims evicted anyway (nothing else was evictable), since start.
+    pub fn protect_owned_fallback(&self) -> u64 {
+        self.protect_owned_fallback
+    }
+
+    /// `V41_B1_REWARM_AFTER_PREFILL`: box 1's OWNED experts that are not resident, decoder layers
+    /// (`CED_DECODER_START..`) first -- where a prefill burst's evictions hurt decode most -- then the encoder layers.
+    pub fn owned_not_resident(&self) -> Vec<(i32, u32)> {
+        let split = crate::config::CED_DECODER_START as i32;
+        let n_layer = crate::config::N_LAYER as i32;
+        (split..n_layer)
+            .chain(0..split)
+            .flat_map(|l| (0..N_EXPERT).map(move |e| (l, e)))
+            .filter(|&(l, e)| hot_set::box1_owns(l, e) == Some(true) && !self.res.slot_of.contains_key(&(l, e)))
+            .collect()
+    }
+
     pub fn set_count_as_prefill(&mut self, v: bool) {
         self.count_as_prefill = v;
     }
@@ -3308,6 +3604,8 @@ impl ExpertPager {
                 // nor overlapping the CPU with the device. One thread per role is the
                 // cheapest test of where the floor actually is. Default 1 = old behaviour.
                 let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                // The per-role threads inherit the caller's decode-critical mark (hedged reads, `V41_EXPERT_HEDGE_MS`).
+                let critical = v4flash_core::hedge::is_critical();
                 std::thread::scope(|sc| {
                     for (name, dst) in [
                         (&names[0], &mut *b0),
@@ -3316,6 +3614,7 @@ impl ExpertPager {
                     ] {
                         let err = &err;
                         sc.spawn(move || {
+                            let _critical = v4flash_core::hedge::critical_scope(critical);
                             let src = WeightSrc::from(owner);
                             match src.tensor(name) {
                                 None => *err.lock().unwrap() = Some(format!("missing {name}")),
@@ -3482,20 +3781,487 @@ impl ExpertPager {
     }
 
     pub fn ensure(&mut self, layer: i32, ids: &[u32]) -> eyre::Result<&[i32]> {
+        let t0 = std::time::Instant::now();
+        let r = self.ensure_core(layer, ids);
+        let ns = t0.elapsed().as_nanos() as u64;
+        if self.count_as_prefill {
+            self.prefill_ensure_ns += ns;
+        } else {
+            self.decode_ensure_ns += ns;
+        }
+        r.map(|()| self.remap.as_slice())
+    }
+
+    fn ensure_core(&mut self, layer: i32, ids: &[u32]) -> eyre::Result<()> {
         // Misses are registered in `slot_of` BEFORE their bytes are read, so any
         // error after that (a read / O_DIRECT error, a reader panic, a HIP repack
         // failure) must release the ones that never landed: the scheduler fails
         // only the affected request and keeps this pager, and an unreleased claim
         // is a permanent, most-recently-used "hit" on the evicted expert's weights
         // (or uninitialised memory) for every later request.
+        self.prune_inflight()?;
         let mut c = Claims::default();
         match self.ensure_inner(layer, ids, &mut c) {
-            Ok(()) => Ok(&self.remap),
+            Ok(()) => Ok(()),
             Err(e) => {
                 self.res.release_unlanded(layer, &c);
-                Err(e)
+                if self.inflight_sets.is_empty() {
+                    return Err(e);
+                }
+                // Every candidate slot was pinned by an in-flight dispatch: wait for them all and retry once
+                // (the pinning only ever narrows the victim search).
+                self.unpin_all_wait()?;
+                let mut c = Claims::default();
+                match self.ensure_inner(layer, ids, &mut c) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        self.res.release_unlanded(layer, &c);
+                        Err(e)
+                    }
+                }
             }
         }
+    }
+
+    /// The slots of `ids` (this layer's box-1 experts, resident after `ensure`) are read by a MoE dispatch just
+    /// enqueued on `stream`: pin them against eviction until an event recorded now completes. Prefill layer-outer
+    /// pass only (`forward_prefill::pin_pass`): both lanes pin, so neither lane's `ensure` needs the drain.
+    pub fn pin_inflight(&mut self, layer: i32, ids: &[u32], stream: &Stream) -> eyre::Result<()> {
+        const RING: usize = 16;
+        self.prune_inflight()?;
+        if self.inflight_ring.len() >= RING {
+            self.inflight_next = (self.inflight_next + 1) % RING;
+            // Reusing an event a live set still waits on: finish that set first (oldest first, in order).
+            while self.inflight_sets.iter().any(|&(i, _)| i == self.inflight_next) {
+                let (i, slots) = self.inflight_sets.pop_front().expect("non-empty");
+                self.inflight_ring[i].synchronize()?;
+                self.unpin(&slots);
+            }
+        }
+        {
+            // Events bind to the device current at creation and are recorded on the iGPU stream.
+            let _dev = self.device.scoped_current()?;
+            if self.inflight_ring.len() < RING {
+                self.inflight_ring.push(Event::new_no_timing()?);
+                self.inflight_next = self.inflight_ring.len() - 1;
+            }
+            self.inflight_ring[self.inflight_next].record(stream)?;
+        }
+        let slots: Vec<u32> = ids.iter().filter_map(|&e| self.res.slot_of.get(&(layer, e)).copied()).collect();
+        for &sl in &slots {
+            if let Some(p) = self.res.pinned.get_mut(sl as usize) {
+                *p = p.saturating_add(1);
+            }
+        }
+        self.inflight_sets.push_back((self.inflight_next, slots));
+        Ok(())
+    }
+
+    fn unpin(&mut self, slots: &[u32]) {
+        for &sl in slots {
+            if let Some(p) = self.res.pinned.get_mut(sl as usize) {
+                *p = p.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Drop the pins of dispatches that have finished (non-blocking; in order).
+    pub fn prune_inflight(&mut self) -> eyre::Result<()> {
+        while let Some(&(i, _)) = self.inflight_sets.front() {
+            if !self.inflight_ring[i].query()? {
+                break;
+            }
+            let (_, slots) = self.inflight_sets.pop_front().expect("non-empty");
+            self.unpin(&slots);
+        }
+        Ok(())
+    }
+
+    /// Wait for every pinned dispatch and drop all pins (end of a pass, or the no-victim fallback).
+    pub fn unpin_all_wait(&mut self) -> eyre::Result<()> {
+        while let Some((i, slots)) = self.inflight_sets.pop_front() {
+            self.inflight_ring[i].synchronize()?;
+            self.unpin(&slots);
+        }
+        Ok(())
+    }
+
+    /// Pinned slots now (tests, logs).
+    pub fn pinned_slots(&self) -> usize {
+        self.res.pinned.iter().filter(|&&p| p > 0).count()
+    }
+
+    /// Start the LATE readers (`readers` threads, each with its own handle on the HF dir, like the prefetcher) and
+    /// `stages` pinned per-role stage sets. Needs the GPU repack (late landings repack from HF layout).
+    pub fn start_late_reader(&mut self, dir: &std::path::Path, readers: usize, stages: usize) -> eyre::Result<()> {
+        if self.repack.is_none() || readers == 0 || stages == 0 {
+            return Ok(());
+        }
+        let sizes = [self.routed.gate_bytes_per_expert, self.routed.up_bytes_per_expert, self.routed.down_bytes_per_expert];
+        let mut free = Vec::with_capacity(stages);
+        for _ in 0..stages {
+            free.push(LateStage([
+                PinnedBuffer::new_with_flags(sizes[0], v4flash_hip::HIP_HOST_MALLOC_NON_COHERENT)?,
+                PinnedBuffer::new_with_flags(sizes[1], v4flash_hip::HIP_HOST_MALLOC_NON_COHERENT)?,
+                PinnedBuffer::new_with_flags(sizes[2], v4flash_hip::HIP_HOST_MALLOC_NON_COHERENT)?,
+            ]));
+        }
+        let queue: LateQueue = std::sync::Arc::new((std::sync::Mutex::new((std::collections::VecDeque::new(), 0)), std::sync::Condvar::new()));
+        let (tx, rx) = std::sync::mpsc::channel::<LateDone>();
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(readers));
+        for i in 0..readers {
+            let (q, tx, dir, live) = (queue.clone(), tx.clone(), dir.to_path_buf(), live.clone());
+            std::thread::Builder::new().name(format!("b1-late-{i}")).spawn(move || {
+                // Late reads run beside `ensure`: keep them out of its read profile (review r3 #6).
+                v4flash_core::hf_v41::set_thread_read_prof(false);
+                let owner = match V41HfWeights::open(&dir, None) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eprintln!("b1-late: cannot open {}: {e:#}; this reader exits", dir.display());
+                        live.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                };
+                loop {
+                    let mut job = {
+                        let (m, cv) = &*q;
+                        let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if let Some(j) = g.0.pop_front() {
+                                g.1 += 1;
+                                break j;
+                            }
+                            g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                        }
+                    };
+                    // A panicking read must still report (and decrement `running`), or the join and the pass-end
+                    // cancel would wait forever (review r3 #3).
+                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::late_read_one(&owner, job.layer, job.id, &mut job.stage)))
+                        .unwrap_or_else(|_| Err("late reader panicked".into()));
+                    let sent = tx.send(LateDone { layer: job.layer, id: job.id, stage: job.stage, ok });
+                    {
+                        let (m, cv) = &*q;
+                        m.lock().unwrap_or_else(|p| p.into_inner()).1 -= 1;
+                        cv.notify_all();
+                    }
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            })?;
+        }
+        eprintln!("expert pager: box-1 LATE reads ON ({readers} readers, {stages} stages of {:.1} MB pinned)", sizes.iter().sum::<usize>() as f64 / 1e6);
+        let remap_dev = {
+            let _dev = self.device.scoped_current()?;
+            [DeviceBuffer::<i32>::new(self.device.id, N_EXPERT as usize)?, DeviceBuffer::<i32>::new(self.device.id, N_EXPERT as usize)?]
+        };
+        let remap_stage = [PinnedBuffer::<i32>::new(N_EXPERT as usize)?, PinnedBuffer::<i32>::new(N_EXPERT as usize)?];
+        self.late = Some(LateReader {
+            queue, live, rx, free, inflight: Default::default(), done: HashMap::new(), busy: Default::default(), spare_events: Vec::new(), sizes,
+            queued: 0, refused: 0, landed: 0, resident: 0, fallback: 0, owned_evict: 0, join_wait_ns: 0,
+            remap_dev, remap_stage, remap_ev: [None, None],
+        });
+        Ok(())
+    }
+
+    /// One expert's three roles, HF layout, per-role reads (the layout `repack_in_place` takes without offsets).
+    fn late_read_one(owner: &V41HfWeights, layer: i32, id: u32, st: &mut LateStage) -> Result<(), String> {
+        let src = WeightSrc::from(owner);
+        let names = [
+            format!("blk.{layer}.ffn_gate_exps.weight"),
+            format!("blk.{layer}.ffn_up_exps.weight"),
+            format!("blk.{layer}.ffn_down_exps.weight"),
+        ];
+        for (name, buf) in names.iter().zip(st.0.iter_mut()) {
+            let t = src.tensor(name).ok_or_else(|| format!("missing {name}"))?;
+            src.read_expert_hf_layout(t, id as usize, buf.as_mut_slice()).map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(())
+    }
+
+    /// Late reads are available.
+    pub fn late_on(&self) -> bool {
+        self.late.as_ref().is_some_and(|l| l.live.load(std::sync::atomic::Ordering::Relaxed) > 0)
+    }
+
+    /// The in-flight registry: `(layer, id)` is being read late (queued, reading, or read and not yet joined).
+    pub fn late_inflight(&self, layer: i32, id: u32) -> bool {
+        self.late.as_ref().is_some_and(|l| l.inflight.contains(&(layer, id)))
+    }
+
+    /// Return stages whose repack has finished to the free list (non-blocking).
+    fn late_reclaim(&mut self) -> eyre::Result<()> {
+        let Some(l) = self.late.as_mut() else { return Ok(()) };
+        while let Some((ev, _)) = l.busy.front() {
+            if !ev.query()? {
+                break;
+            }
+            let (ev, stages) = l.busy.pop_front().expect("non-empty");
+            l.free.extend(stages);
+            l.spare_events.push(ev);
+        }
+        Ok(())
+    }
+
+    /// Queue LATE reads for `ids` of `layer` (not resident, not already in flight), one free stage each; returns the
+    /// ids queued (the caller treats only those as late; a refused id stays box 2's).
+    pub fn late_read(&mut self, layer: i32, ids: &[u32]) -> eyre::Result<Vec<u32>> {
+        self.late_reclaim()?;
+        let resident: Vec<bool> = ids.iter().map(|&e| self.is_resident(layer, e)).collect();
+        let Some(l) = self.late.as_mut() else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        let mut jobs = Vec::new();
+        for (&e, &res) in ids.iter().zip(&resident) {
+            if res || l.inflight.contains(&(layer, e)) {
+                continue;
+            }
+            let Some(stage) = l.free.pop() else {
+                l.refused += 1;
+                continue;
+            };
+            l.inflight.insert((layer, e));
+            jobs.push(LateJob { layer, id: e, stage });
+            out.push(e);
+        }
+        if !jobs.is_empty() {
+            l.queued += jobs.len() as u64;
+            let (m, cv) = &*l.queue;
+            m.lock().unwrap_or_else(|p| p.into_inner()).0.extend(jobs);
+            cv.notify_all();
+        }
+        Ok(out)
+    }
+
+    /// Land the late experts `ids` of `layer` before the unit's late MoE pass: an id already resident keeps its slot; one
+    /// in flight is waited for and landed; any other (its read failed, or it was evicted after landing) is read now,
+    /// synchronously, and landed. Claims skip pinned slots, slots newer than `call_tick` (refuse what this unit or the
+    /// next one just touched) and hot-set-OWNED slots (fallback: plain LRU). Repacks are queued on the repack stream
+    /// without a per-expert sync; ONE event is recorded after them and made the dependency of `wait_stream`. Returns
+    /// (id, slot) in `ids` order.
+    pub fn late_join(&mut self, layer: i32, ids: &[u32], call_tick: u64, wait_stream: &Stream) -> eyre::Result<Vec<(u32, u32)>> {
+        if self.late.is_none() || ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.late_reclaim()?;
+        let t0 = std::time::Instant::now();
+        let lru_lo = {
+            let lo = self.dense_slots();
+            if lo >= self.n_slots as usize { 0 } else { lo }
+        };
+        let n_slots = self.n_slots as usize;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut used: Vec<LateStage> = Vec::new();
+        let mut waited_ns = 0u64;
+        for &e in ids {
+            let key = (layer, e);
+            if let Some(&slot) = self.res.slot_of.get(&key) {
+                self.res.touch(slot);
+                if let Some(l) = self.late.as_mut() {
+                    l.resident += 1;
+                    if l.inflight.remove(&key) {
+                        // Its read is still running: take the result back so the stage returns (review r3 #5).
+                        while !l.done.contains_key(&key) {
+                            match l.rx.recv() {
+                                Ok(d) => {
+                                    l.done.insert((d.layer, d.id), d);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(d) = l.done.remove(&key) {
+                            l.free.push(d.stage);
+                        }
+                    }
+                }
+                out.push((e, slot));
+                continue;
+            }
+            // Wait for its read if it is in flight; else (failed / evicted / never queued) read it here.
+            let mut done: Option<LateDone> = None;
+            {
+                let l = self.late.as_mut().expect("checked");
+                if l.inflight.contains(&key) {
+                    let tw = std::time::Instant::now();
+                    while !l.done.contains_key(&key) {
+                        match l.rx.recv() {
+                            Ok(d) => {
+                                l.done.insert((d.layer, d.id), d);
+                            }
+                            // Every reader gone: the synchronous fallback below reads it (review r3 #4).
+                            Err(_) => break,
+                        }
+                    }
+                    waited_ns += tw.elapsed().as_nanos() as u64;
+                    done = l.done.remove(&key);
+                    l.inflight.remove(&key);
+                }
+            }
+            let stage = match done {
+                Some(d) if d.ok.is_ok() => d.stage,
+                other => {
+                    // Synchronous fallback on this thread (never `ensure`: it would rebuild the shared remap).
+                    let mut st = match other {
+                        Some(d) => d.stage,
+                        None => self.late_take_stage()?,
+                    };
+                    Self::late_read_one(&self.owner, layer, e, &mut st).map_err(|m| eyre!("late read L{layer} e{e}: {m}"))?;
+                    if let Some(l) = self.late.as_mut() {
+                        l.fallback += 1;
+                    }
+                    st
+                }
+            };
+            let (slot, evicted) = self.res.claim_skipping(key, lru_lo, n_slots, call_tick, &|k| hot_set::box1_owns(k.0, k.1) == Some(true))?;
+            if let Some(old) = evicted {
+                if hot_set::box1_owns(old.0, old.1) == Some(true) {
+                    if let Some(l) = self.late.as_mut() {
+                        l.owned_evict += 1;
+                    }
+                }
+            }
+            {
+                let (rp, st) = (self.repack.as_ref().expect("late needs the GPU repack"), self.repack_stream.as_ref().expect("repack stream"));
+                Self::repack_queue(rp, st, &mut self.routed, slot, &stage.0)?;
+            }
+            used.push(stage);
+            if let Some(l) = self.late.as_mut() {
+                l.landed += 1;
+            }
+            out.push((e, slot));
+        }
+        if !used.is_empty() {
+            let _dev = self.device.scoped_current()?;
+            let l = self.late.as_mut().expect("checked");
+            let ev = match l.spare_events.pop() {
+                Some(ev) => ev,
+                None => Event::new_no_timing()?,
+            };
+            ev.record(self.repack_stream.as_ref().expect("repack stream"))?;
+            wait_stream.wait_event(&ev)?;
+            l.busy.push_back((ev, used));
+        }
+        if let Some(l) = self.late.as_mut() {
+            l.join_wait_ns += waited_ns;
+        }
+        let _ = t0;
+        Ok(out)
+    }
+
+    /// A free stage for a synchronous fallback read: reclaim, else wait for the oldest busy repack.
+    fn late_take_stage(&mut self) -> eyre::Result<LateStage> {
+        self.late_reclaim()?;
+        let l = self.late.as_mut().expect("late on");
+        if let Some(st) = l.free.pop() {
+            return Ok(st);
+        }
+        if let Some((ev, stages)) = l.busy.pop_front() {
+            ev.synchronize()?;
+            l.free.extend(stages);
+            l.spare_events.push(ev);
+            return Ok(l.free.pop().expect("a busy entry holds >= 1 stage"));
+        }
+        // Every stage is in a queued/running read or an unjoined result: take one from the results.
+        if let Some(k) = l.done.keys().next().copied() {
+            let d = l.done.remove(&k).expect("present");
+            l.inflight.remove(&k);
+            return Ok(d.stage);
+        }
+        let d = l.rx.recv().map_err(|_| eyre!("late readers gone and every stage held"))?;
+        l.inflight.remove(&(d.layer, d.id));
+        Ok(d.stage)
+    }
+
+    /// End of a pass / error (rev 3, 2.3): drop QUEUED reads, WAIT for running ones (a pread cannot be aborted), drop
+    /// unjoined results, wait for queued repacks; every stage back on the free list, registry empty.
+    pub fn late_cancel_all(&mut self) -> eyre::Result<()> {
+        let Some(l) = self.late.as_mut() else { return Ok(()) };
+        {
+            let (m, cv) = &*l.queue;
+            let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+            for j in g.0.drain(..) {
+                l.free.push(j.stage);
+            }
+            while g.1 > 0 {
+                g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        while let Ok(d) = l.rx.try_recv() {
+            l.free.push(d.stage);
+        }
+        for (_, d) in l.done.drain() {
+            l.free.push(d.stage);
+        }
+        while let Some((ev, stages)) = l.busy.pop_front() {
+            ev.synchronize()?;
+            l.free.extend(stages);
+            l.spare_events.push(ev);
+        }
+        l.inflight.clear();
+        Ok(())
+    }
+
+    /// (queued, refused, landed, resident at join, fallback, owned evictions, join wait ms) since start.
+    pub fn late_stats(&self) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+        self.late.as_ref().map(|l| (l.queued, l.refused, l.landed, l.resident, l.fallback, l.owned_evict, l.join_wait_ns / 1_000_000))
+    }
+
+    /// Upload lane `lane`'s PRIVATE late remap for `landed` (id, slot) on `stream`: every id 0 (not this pass's), each
+    /// landed id `-(slot+1)` (the het-split builder's "ours at slot"). Stream-ordered; the pinned stage is reused only
+    /// after its previous upload's event.
+    pub fn late_remap_upload(&mut self, lane: usize, landed: &[(u32, u32)], stream: &Stream) -> eyre::Result<()> {
+        let dev = self.device.scoped_current()?;
+        let l = self.late.as_mut().ok_or_else(|| eyre!("late reads off"))?;
+        let lane = lane & 1;
+        if let Some(ev) = l.remap_ev[lane].as_ref() {
+            ev.synchronize()?;
+        }
+        let st = l.remap_stage[lane].as_mut_slice();
+        st.fill(0);
+        for &(e, slot) in landed {
+            st[e as usize] = -(slot as i32) - 1;
+        }
+        l.remap_dev[lane].copy_from_host_async(l.remap_stage[lane].as_slice(), stream)?;
+        if l.remap_ev[lane].is_none() {
+            l.remap_ev[lane] = Some(Event::new_no_timing()?);
+        }
+        l.remap_ev[lane].as_ref().expect("set").record(stream)?;
+        drop(dev);
+        Ok(())
+    }
+
+    /// Lane `lane`'s private late remap (the late pass hands it to the dispatch instead of `remap_dev(layer)`).
+    pub fn late_remap_dev(&self, lane: usize) -> Option<&DeviceBuffer<i32>> {
+        self.late.as_ref().map(|l| &l.remap_dev[lane & 1])
+    }
+
+    /// Free stages now (tests, logs).
+    pub fn late_free_stages(&self) -> usize {
+        self.late.as_ref().map_or(0, |l| l.free.len())
+    }
+
+    /// `repack_in_place` WITHOUT the trailing stream sync (late landings: one event after all of them).
+    fn repack_queue(rp: &Mxfp4Repack, st: &Stream, routed: &mut RoutedExpertWeights, slot: u32, stage: &[PinnedBuffer<u8>; 3]) -> eyre::Result<()> {
+        let geom = [
+            (N_FF_EXP as u32, (N_EMBD / 32) as u32),
+            (N_FF_EXP as u32, (N_EMBD / 32) as u32),
+            (N_EMBD as u32, (N_FF_EXP / 32) as u32),
+        ];
+        let bpe = [routed.gate_bytes_per_expert, routed.up_bytes_per_expert, routed.down_bytes_per_expert];
+        for i in 0..3 {
+            let (rows, nb) = geom[i];
+            let dst = match i {
+                0 => &mut routed.gate.buffer,
+                1 => &mut routed.up.buffer,
+                _ => &mut routed.down.buffer,
+            };
+            rp.launch_from_ptr(st, dst, slot as usize * bpe[i], stage[i].device_ptr(), stage[i].len(), rows, nb)?;
+        }
+        Ok(())
+    }
+
+    /// The pager's LRU tick now (the join's `call_tick`: capture it BEFORE the next unit's `ensure`).
+    pub fn tick(&self) -> u64 {
+        self.res.tick
     }
 
     fn ensure_inner(&mut self, layer: i32, ids: &[u32], c: &mut Claims) -> eyre::Result<()> {
@@ -3572,7 +4338,18 @@ impl ExpertPager {
             // Slot claimed NOW (slot_of + slot_key + touch) so the next miss cannot
             // pick it again; the remap entry is written once the bytes have landed,
             // and `ensure` releases the claim if they never do.
-            let slot = self.res.claim(key, lru_lo, lru_hi, call_tick)?;
+            // `V41_B1_PROTECT_OWNED` + PREFILL rows: the victim search skips box 1's owned set (as the late join's
+            // `claim_skipping`); plain LRU only when nothing else is evictable (counted).
+            let slot = if self.prefill_rows && crate::knobs::B1_PROTECT_OWNED.on() {
+                let owned = |k: (i32, u32)| hot_set::box1_owns(k.0, k.1) == Some(true);
+                let (slot, evicted) = self.res.claim_skipping(key, lru_lo, lru_hi, call_tick, &owned)?;
+                if evicted.is_some_and(owned) {
+                    self.protect_owned_fallback += 1;
+                }
+                slot
+            } else {
+                self.res.claim(key, lru_lo, lru_hi, call_tick)?
+            };
             // Safety net for the degenerate case above: if this slot does fall inside a
             // dense window, that window is no longer a faithful copy of its layer.
             if (slot as usize) < self.dense_slots() {
@@ -3588,6 +4365,9 @@ impl ExpertPager {
         // counts a prefix of `c.pending`.
         let k = self.stages.len().max(1);
         let pending = &c.pending;
+        // DECODE-critical reads (`count_as_prefill` is false for decode rows and verifies since 10-14): only these may
+        // hedge to the mirror (`V41_EXPERT_HEDGE_MS`, `v4flash_core::hedge::critical_scope`).
+        let critical = !self.count_as_prefill;
         for chunk in pending.chunks(k) {
             let t_read = std::time::Instant::now();
             let rp0 = v4flash_core::hf_v41::expert_read_profile();
@@ -3605,6 +4385,7 @@ impl ExpertPager {
                         let [p0, p1, p2] = st;
                         let (b0, b1, b2) = (p0.as_mut_slice(), p1.as_mut_slice(), p2.as_mut_slice());
                         hs.push(sc.spawn(move || -> R {
+                            let _critical = v4flash_core::hedge::critical_scope(critical);
                             Self::read_miss_into(owner, gpu_repack, layer, id, names, b0, b1, b2)
                                 .map_err(|e| format!("{e:#}"))
                         }));
@@ -3843,6 +4624,8 @@ impl ExpertPager {
             decode_n_runs: self.decode_n_runs,
             decode_n_direct: self.decode_n_direct,
             decode_n_raw: self.decode_n_raw,
+            prefill_ensure_ns: self.prefill_ensure_ns,
+            decode_ensure_ns: self.decode_ensure_ns,
         }
     }
 
@@ -3923,6 +4706,9 @@ pub struct PagerCounters {
     pub decode_n_runs: u64,
     pub decode_n_direct: u64,
     pub decode_n_raw: u64,
+    /// Wall time inside `ensure` by phase (`ExpertPager::decode_ensure_ns`).
+    pub prefill_ensure_ns: u64,
+    pub decode_ensure_ns: u64,
 }
 
 impl std::ops::Sub for PagerCounters {
@@ -3949,6 +4735,8 @@ impl std::ops::Sub for PagerCounters {
             decode_n_runs: self.decode_n_runs - o.decode_n_runs,
             decode_n_direct: self.decode_n_direct - o.decode_n_direct,
             decode_n_raw: self.decode_n_raw - o.decode_n_raw,
+            prefill_ensure_ns: self.prefill_ensure_ns - o.prefill_ensure_ns,
+            decode_ensure_ns: self.decode_ensure_ns - o.decode_ensure_ns,
         }
     }
 }
@@ -4016,6 +4804,56 @@ mod residency_tests {
         assert!(r.claim((1, 6), 0, 2, t0).is_err(), "both slots belong to this call");
         assert_eq!(r.slot_of.get(&(0, 0)), Some(&0), "the hit survives");
         assert_eq!(r.slot_of.get(&(1, 5)), Some(&1), "the earlier claim survives");
+        consistent(&r);
+    }
+
+    /// `V41_PREFILL_PIN_INFLIGHT`: a slot an in-flight dispatch reads is never
+    /// the victim, even when it is the least recently used; with every slot
+    /// pinned the claim fails (the caller waits the pins out and retries).
+    #[test]
+    fn claim_skips_pinned_slots() {
+        let mut r = full(3);
+        let t0 = r.tick;
+        r.pinned[0] = 1; // slot 0 is the LRU but a live dispatch reads it
+        assert_eq!(r.claim((2, 9), 0, 3, t0).unwrap(), 1, "the oldest UNPINNED slot");
+        assert_eq!(r.slot_of.get(&(0, 0)), Some(&0), "the pinned expert survives");
+        r.pinned[2] = 1;
+        assert!(r.claim((2, 10), 0, 3, t0).is_err(), "slot 1 is this call's, 0 and 2 are pinned");
+        r.pinned = vec![0; 3];
+        consistent(&r);
+    }
+
+    /// LATE claims (design rev 3, 2.4): skip the slots `skip` names (decode's
+    /// owned set) while anything else is eligible, report the evicted key, and
+    /// fall back to the plain LRU claim when nothing is; pinned slots and slots
+    /// newer than `call_tick` are never victims either way.
+    #[test]
+    fn lru_victim_skipping_skips_and_returns_none_when_all_skipped() {
+        let mut r = Residency::new(4);
+        for (i, k) in [(0, 10u32), (0, 11), (0, 12), (0, 13)].into_iter().enumerate() {
+            let s = r.claim(k, 0, 4, u64::MAX).unwrap();
+            assert_eq!(s as usize, i);
+        }
+        // LRU order is claim order: slot 0 oldest. Skip expert 10 -> slot 1.
+        assert_eq!(r.lru_victim(0..4), Some(0));
+        assert_eq!(r.lru_victim_skipping(0..4, &|k| k.1 == 10), Some(1));
+        // A pinned slot is skipped too.
+        r.pinned[1] = 1;
+        assert_eq!(r.lru_victim_skipping(0..4, &|k| k.1 == 10), Some(2));
+        assert_eq!(r.lru_victim_skipping(0..4, &|_| true), None, "all skipped: the caller falls back");
+    }
+
+    #[test]
+    fn claim_skipping_avoids_owned_then_falls_back() {
+        let mut r = full(4); // keys (0, 0..4), LRU order 0,1,2,3
+        let t0 = r.tick;
+        let owned = |k: (i32, u32)| k.1 == 0 || k.1 == 1;
+        let (s, old) = r.claim_skipping((5, 50), 0, 4, t0, &owned).unwrap();
+        assert_eq!((s, old), (2, Some((0, 2))), "oldest NON-owned slot");
+        r.pinned[3] = 1;
+        let (s, old) = r.claim_skipping((5, 51), 0, 4, t0, &owned).unwrap();
+        assert_eq!((s, old), (0, Some((0, 0))), "nothing else eligible: plain LRU (slot 3 pinned, 2 is this call's)");
+        r.pinned = vec![0; 4];
         consistent(&r);
     }
 

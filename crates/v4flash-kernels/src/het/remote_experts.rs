@@ -1593,6 +1593,8 @@ struct PfDone {
     restore: u64,
     /// `PfJob::likely`: lands in the nursery.
     likely: bool,
+    /// `PfJob::readahead` (evtrace only: the landing is a plain prefill-class one).
+    readahead: bool,
     /// `PfJob::roles`: the roles read (`ROLES_GATEUP` = a PARTIAL landing).
     roles: Roles,
     offs: [Option<(usize, usize, u32, u32)>; 3],
@@ -1607,6 +1609,15 @@ struct PfDone {
     /// role (start, end) x3, then the drive route (`ExpertRoute::code`).
     ev: [f64; 18],
 }
+
+/// `PfJob::set` of a job queued WITHOUT a staging set. A READAHEAD job takes one
+/// of the readahead sets when a reader starts it (`PfQueue::pop_role`); a
+/// CERTAIN job that found no general set free is handed the next general set
+/// the compute thread frees (`B2Prefetch::release_set` -> `assign_waiting`).
+/// 10-11: taking a set at ARRIVAL or dropping the word dropped ~200 of a
+/// 1024-row frame's early-page picks per request (16 general sets), which then
+/// came back as serial demand misses (~100 x 2.6 ms per request).
+const NO_SET: usize = usize::MAX;
 
 /// One background read for the prefetch readers.
 struct PfJob {
@@ -1642,6 +1653,15 @@ struct PfJob {
     /// LIKELY read under `likely_gateup_only` (a PARTIAL landing). A
     /// promotion to certain keeps the mask: the pass completes the slot.
     roles: Roles,
+    /// READAHEAD (docs/v41/B2_READAHEAD_LANE_DESIGN.md 2.3): a hub prefill
+    /// read-ahead word (`prefetch_words_prefill`) in a staging set of its own,
+    /// run by the dedicated readahead readers only (`PfQueue::pop_role`): no
+    /// certain-read pop gate, no pre-yield, but its chunks pause for demand and
+    /// certain reads like a LIKELY read's. Queued at the back like a
+    /// speculative job and in the same queue, so `pending`, `promote` and
+    /// urgency are shared (review r2 MINOR-A): promoted, it becomes certain and
+    /// any reader may run it.
+    readahead: bool,
     t_hint: std::time::Instant,
 }
 
@@ -1676,6 +1696,13 @@ struct PfQueueInner {
     running_spec: usize,
     running_certain: usize,
     running_likely: usize,
+    /// Readahead readers holding a NOT-certain readahead job (they have their
+    /// own threads: no reader cap shared with speculative / LIKELY jobs).
+    running_readahead: usize,
+    /// Free READAHEAD staging sets: a readahead job takes one at POP (`NO_SET`
+    /// while queued); the compute thread returns it after the landing
+    /// (`release_ra_set`).
+    ra_free: Vec<usize>,
     /// At most this many speculative jobs run at once: the rest of the readers
     /// (`V41_B2_PREFETCH_RESERVE`) are kept for certain ones.
     max_spec: usize,
@@ -1702,6 +1729,8 @@ impl PfQueue {
                 running_spec: 0,
                 running_certain: 0,
                 running_likely: 0,
+                running_readahead: 0,
+                ra_free: Vec::new(),
                 max_spec: max_spec.max(1),
                 n_readers: n_readers.max(1),
                 closed: false,
@@ -1726,7 +1755,9 @@ impl PfQueue {
             g.jobs.push_back(job);
         }
         drop(g);
-        self.cv.notify_one();
+        // All: readers wait on one condvar in two ROLES (`pop_role`); one
+        // wake-up could go to a reader that cannot take this job.
+        self.cv.notify_all();
     }
 
     /// A request needs `(layer, e)`, which is already pending: move its job up
@@ -1743,8 +1774,11 @@ impl PfQueue {
                 let mut job = g.jobs.remove(i).expect("index from position");
                 job.certain = true;
                 job.likely = false;
-                let at = g.jobs.iter().position(|j| !j.certain).unwrap_or(g.jobs.len());
-                g.jobs.insert(at, job);
+                // FRONT: a request is blocked on it now -- ahead of every queued
+                // certain job, incl. later frames' set-less early-page words,
+                // and first for the next freed set (`assign_waiting`; review r5
+                // MINOR-1).
+                g.jobs.push_front(job);
                 true
             }
             // A speculative read already running on the primary under urgency
@@ -1775,6 +1809,7 @@ impl PfQueue {
     /// while a LIKELY read runs (design 3.2: speculative pauses for LIKELY);
     /// a LIKELY read (`likely`) holds off for certain reads only, never for
     /// speculative or other LIKELY ones.
+    /// A READAHEAD read's chunks wait like a LIKELY read's (`likely` true).
     fn background_should_wait_cls(&self, layer: u32, e: u32, likely: bool) -> bool {
         let g = self.inner.lock().unwrap();
         if g.urgent.contains(&(layer, e)) {
@@ -1804,6 +1839,86 @@ impl PfQueue {
         [g.running_certain as f64, g.running_spec as f64, qc as f64, (g.jobs.len() - qc - ql) as f64]
     }
 
+    /// The readahead sets free at start (`prefetch_words_core`).
+    fn set_ra_free(&self, sets: Vec<usize>) {
+        self.inner.lock().unwrap().ra_free = sets;
+        self.cv.notify_all();
+    }
+
+    /// A PROMOTED readahead job still queued without a set while every readahead
+    /// set is taken: give it `set` (a general one; a certain word may use any,
+    /// `pick_set`), so a general reader starts it now instead of after a
+    /// paused readahead read frees a set (review r4 MINOR-1). Returns false
+    /// (the caller keeps `set`) when the job is not queued, not set-less, not
+    /// certain, or a readahead set is free.
+    fn assign_set_if_starved(&self, layer: u32, e: u32, set: usize) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if !g.ra_free.is_empty() {
+            return false;
+        }
+        let Some(j) = g.jobs.iter_mut().find(|j| j.layer == layer && j.e == e && j.readahead && j.certain && j.set == NO_SET) else {
+            return false;
+        };
+        j.set = set;
+        drop(g);
+        self.cv.notify_all();
+        true
+    }
+
+    /// The compute thread freed GENERAL set `set`: hand it to the OLDEST queued
+    /// certain job without a set (an early-page / park word that found none
+    /// free; or a promoted readahead job while no readahead set is free).
+    /// Returns false (the caller keeps `set`) when none waits.
+    fn assign_waiting(&self, set: usize) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let ra_empty = g.ra_free.is_empty();
+        let Some(j) = g.jobs.iter_mut().find(|j| j.certain && j.set == NO_SET && (!j.readahead || ra_empty)) else {
+            return false;
+        };
+        j.set = set;
+        drop(g);
+        self.cv.notify_all();
+        true
+    }
+
+    /// Queued certain jobs still waiting for a general set (stats, tests).
+    fn setless_certain(&self) -> usize {
+        self.inner.lock().unwrap().jobs.iter().filter(|j| j.certain && !j.readahead && j.set == NO_SET).count()
+    }
+
+    /// A readahead set is free again (its read landed, or failed / was stale).
+    fn release_ra_set(&self, set: usize) {
+        debug_assert!(set != NO_SET);
+        self.inner.lock().unwrap().ra_free.push(set);
+        self.cv.notify_all();
+    }
+
+    /// Bound the QUEUED not-certain readahead jobs at `cap`: the OLDEST beyond
+    /// it are removed (their layers are the ones a pass reaches first, or has
+    /// already passed); returns their keys (the caller clears `pending`).
+    fn trim_readahead(&self, cap: usize) -> Vec<(u32, u32)> {
+        let mut g = self.inner.lock().unwrap();
+        let n = g.jobs.iter().filter(|j| j.readahead && !j.certain).count();
+        let mut excess = n.saturating_sub(cap);
+        let mut out = Vec::with_capacity(excess);
+        g.jobs.retain(|j| {
+            if excess > 0 && j.readahead && !j.certain {
+                excess -= 1;
+                out.push((j.layer, j.e));
+                false
+            } else {
+                true
+            }
+        });
+        out
+    }
+
+    /// Running not-certain readahead reads, queued readahead jobs (tests, stats).
+    fn counts_readahead(&self) -> [usize; 2] {
+        let g = self.inner.lock().unwrap();
+        [g.running_readahead, g.jobs.iter().filter(|j| j.readahead && !j.certain).count()]
+    }
+
     /// `evtrace`: running LIKELY, queued LIKELY.
     fn counts_likely(&self) -> [f64; 2] {
         let g = self.inner.lock().unwrap();
@@ -1830,27 +1945,88 @@ impl PfQueue {
     /// running certain ones (still at most `max_spec`), and a speculative job
     /// handed out is recorded in `spec_keys` until `finish_spec_key`.
     fn pop_mode(&self, urgency: bool) -> Option<PfJob> {
+        self.pop_role(urgency, None)
+    }
+
+    /// `pop_mode` for a reader of a ROLE (design 2.3): a general reader
+    /// (`ra_reader` None) never takes a not-certain readahead job, and a
+    /// certain (promoted) one only while a readahead set is free -- it
+    /// considers the first job it may take; readahead reader `Some(i)` takes
+    /// a readahead job -- certain first, then the oldest -- ungated (its own
+    /// threads: no cap is shared and it never holds a reader a certain read
+    /// needs), while a readahead set is free and `i < knobs::readahead_par()`
+    /// (the live active count; it re-checks every 100 ms). A set-less job gets
+    /// its set HERE.
+    fn pop_role(&self, urgency: bool, ra_reader: Option<usize>) -> Option<PfJob> {
         let mut g = self.inner.lock().unwrap();
         loop {
             if g.closed {
-                // Shutdown drains everything, ungated.
-                let j = g.jobs.pop_front()?;
-                if j.certain { g.running_certain += 1 } else if j.likely { g.running_likely += 1 } else { g.running_spec += 1 }
+                // Shutdown drains everything, ungated; a set-less readahead job
+                // with no set left is discarded (nothing waits on it any more).
+                let mut j = g.jobs.pop_front()?;
+                if j.set == NO_SET {
+                    match if j.readahead { g.ra_free.pop() } else { None } {
+                        Some(set) => j.set = set,
+                        None => continue,
+                    }
+                }
+                if j.certain {
+                    g.running_certain += 1
+                } else if j.readahead {
+                    g.running_readahead += 1
+                } else if j.likely {
+                    g.running_likely += 1
+                } else {
+                    g.running_spec += 1
+                }
                 return Some(j);
+            }
+            if let Some(idx) = ra_reader {
+                let active = idx < knobs::readahead_par();
+                let found = if active && !g.ra_free.is_empty() {
+                    g.jobs.iter().position(|j| j.readahead && j.certain).or_else(|| g.jobs.iter().position(|j| j.readahead))
+                } else {
+                    None
+                };
+                if let Some(i) = found {
+                    let mut j = g.jobs.remove(i).expect("index from position");
+                    if j.set == NO_SET {
+                        j.set = g.ra_free.pop().expect("checked non-empty");
+                    }
+                    if j.certain {
+                        g.running_certain += 1;
+                    } else {
+                        g.running_readahead += 1;
+                        if urgency {
+                            g.spec_keys.insert((j.layer, j.e));
+                        }
+                    }
+                    return Some(j);
+                }
+                // Timed: the active count is a live knob.
+                g = self.cv.wait_timeout(g, std::time::Duration::from_millis(100)).unwrap().0;
+                continue;
             }
             // LIKELY and speculative jobs share the speculative reader cap
             // (round 3, finding 2: LIKELY must never occupy the certain reserve).
             let below_cap = g.running_spec + g.running_likely < Self::spec_cap(&g, urgency);
-            match g.jobs.front() {
+            let ra_set = !g.ra_free.is_empty();
+            // A set-less certain (non-readahead) job waits for `assign_waiting`.
+            let at = g.jobs.iter().position(|j| if j.readahead { j.certain && (j.set != NO_SET || ra_set) } else { j.set != NO_SET });
+            match at.map(|i| &g.jobs[i]) {
                 Some(j) if j.certain => {
                     g.running_certain += 1;
-                    return g.jobs.pop_front();
+                    let mut j = g.jobs.remove(at.expect("matched"))?;
+                    if j.set == NO_SET {
+                        j.set = g.ra_free.pop().expect("checked non-empty");
+                    }
+                    return Some(j);
                 }
                 // A LIKELY job pops whether or not a certain one runs (it does
                 // not yield; its chunks may pause instead).
                 Some(j) if j.likely && below_cap => {
                     g.running_likely += 1;
-                    let j = g.jobs.pop_front()?;
+                    let j = g.jobs.remove(at.expect("matched"))?;
                     if urgency {
                         g.spec_keys.insert((j.layer, j.e));
                     }
@@ -1858,7 +2034,7 @@ impl PfQueue {
                 }
                 Some(j) if !j.likely && below_cap && (urgency || g.running_certain == 0) => {
                     g.running_spec += 1;
-                    let j = g.jobs.pop_front()?;
+                    let j = g.jobs.remove(at.expect("matched"))?;
                     if urgency {
                         g.spec_keys.insert((j.layer, j.e));
                     }
@@ -1891,8 +2067,15 @@ impl PfQueue {
     /// now on, so the gate keeps new speculative reads off the drives while it
     /// runs.
     fn reclassify_certain(&self, from_likely: bool) {
+        self.reclassify_certain_cls(from_likely, false)
+    }
+
+    /// `reclassify_certain` for any class (`readahead` wins).
+    fn reclassify_certain_cls(&self, from_likely: bool, from_readahead: bool) {
         let mut g = self.inner.lock().unwrap();
-        if from_likely {
+        if from_readahead {
+            g.running_readahead = g.running_readahead.saturating_sub(1);
+        } else if from_likely {
             g.running_likely = g.running_likely.saturating_sub(1);
         } else {
             g.running_spec = g.running_spec.saturating_sub(1);
@@ -1908,9 +2091,16 @@ impl PfQueue {
 
     /// A reader finished a job of the given class (`certain` wins).
     fn finished_cls(&self, certain: bool, likely: bool) {
+        self.finished_class(certain, likely, false)
+    }
+
+    /// `finished_cls` with the readahead class (`certain` wins, then readahead).
+    fn finished_class(&self, certain: bool, likely: bool, readahead: bool) {
         let mut g = self.inner.lock().unwrap();
         if certain {
             g.running_certain = g.running_certain.saturating_sub(1);
+        } else if readahead {
+            g.running_readahead = g.running_readahead.saturating_sub(1);
         } else if likely {
             g.running_likely = g.running_likely.saturating_sub(1);
         } else {
@@ -1942,6 +2132,9 @@ fn b2_spec_chunk_bytes() -> usize {
 
 /// The io_throttle token of a background read: `layer << 16 | e`, plus this
 /// bit for a LIKELY read (design 3.2: its chunks pause for certain reads only).
+/// A READAHEAD read's chunks pause like a LIKELY read's (design 2.3: for demand
+/// and certain reads, never for speculative / LIKELY ones), so its token
+/// carries the same bit.
 const PAUSE_TOKEN_LIKELY: u64 = 1 << 40;
 
 fn pause_token(layer: u32, e: u32, likely: bool) -> u64 {
@@ -2022,6 +2215,7 @@ struct PfFinish<'a> {
     q: &'a PfQueue,
     certain: bool,
     likely: bool,
+    readahead: bool,
     /// A speculative key `pop_mode(true)` recorded, released with the job.
     spec_key: Option<(u32, u32)>,
 }
@@ -2031,7 +2225,7 @@ impl Drop for PfFinish<'_> {
         if let Some((l, e)) = self.spec_key {
             self.q.finish_spec_key(l, e);
         }
-        self.q.finished_cls(self.certain, self.likely);
+        self.q.finished_class(self.certain, self.likely, self.readahead);
     }
 }
 
@@ -2041,8 +2235,21 @@ impl Drop for PfFinish<'_> {
 /// admissions for the general sets), then a general set under the
 /// speculative rule; a speculative word never takes one of the last
 /// `2 * reserve` general sets (kept for certain words); a certain word takes
-/// any general set. `None` = dropped.
+/// any general set, or with none free is queued WITHOUT one (`NO_SET`: it gets
+/// the next general set freed, `assign_waiting`) -- never dropped. `None` =
+/// dropped.
 fn pick_set(free: &mut Vec<usize>, free_likely: &mut Vec<usize>, certain: bool, likely: bool, reserve: usize) -> Option<usize> {
+    pick_set_ra(free, free_likely, certain, likely, false, reserve)
+}
+
+/// `pick_set` with the READAHEAD class (design 2.3): a readahead word is
+/// queued WITHOUT a set (`NO_SET`: it takes one of its own sets when a reader
+/// starts it, `PfQueue::pop_role`) -- never a general set, so park / certain
+/// reads never lose one to it; the queue is bounded by `trim_readahead`.
+fn pick_set_ra(free: &mut Vec<usize>, free_likely: &mut Vec<usize>, certain: bool, likely: bool, readahead: bool, reserve: usize) -> Option<usize> {
+    if readahead && !certain {
+        return Some(NO_SET);
+    }
     if likely && !certain {
         if let Some(s) = free_likely.pop() {
             return Some(s);
@@ -2050,6 +2257,9 @@ fn pick_set(free: &mut Vec<usize>, free_likely: &mut Vec<usize>, certain: bool, 
     }
     if !certain && free.len() <= 2 * reserve {
         return None;
+    }
+    if certain {
+        return Some(free.pop().unwrap_or(NO_SET));
     }
     free.pop()
 }
@@ -2063,9 +2273,16 @@ struct B2Prefetch {
     stages: Vec<[PinnedBuffer<u8>; 3]>,
     /// Free GENERAL sets (indices `< n_general`).
     free: Vec<usize>,
-    /// Free sets of the RESERVED pair for LIKELY words (indices `>= n_general`).
+    /// Free sets of the RESERVED pair for LIKELY words (indices in `n_general..ra_start`).
     free_likely: Vec<usize>,
     n_general: usize,
+    /// READAHEAD sets are indices `>= ra_start` (design 2.3); their free list
+    /// is the queue's (`PfQueueInner::ra_free`: taken at pop).
+    ra_start: usize,
+    /// Reads sent on `rx_done` and not yet received (a reader increments it
+    /// BEFORE its send, the compute thread decrements after each receive): the
+    /// cheap gate of the prompt landing points (design 2.2).
+    done_ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pending: std::collections::HashSet<(u32, u32)>,
     pub hinted: u64,
     pub admitted: u64,
@@ -2075,6 +2292,9 @@ struct B2Prefetch {
     pub waited: u64,
     /// Urgent requests for a key already pending (promoted instead of deduped).
     pub promoted: u64,
+    /// READAHEAD words queued / dropped for want of a readahead set (design 2.3).
+    pub ra_hinted: u64,
+    pub ra_dropped: u64,
     /// Sums over completed reads: hint->start queueing, read wall, count.
     pub queue_ns: u64,
     pub read_ns: u64,
@@ -2082,11 +2302,23 @@ struct B2Prefetch {
 }
 
 impl B2Prefetch {
+    /// After a successful `promote` of `(layer, e)`: a set-less readahead job
+    /// with no readahead set free gets a general set (review r4 MINOR-1).
+    fn feed_promoted(&mut self, layer: u32, e: u32) {
+        if let Some(set) = self.free.pop() {
+            if !self.queue.assign_set_if_starved(layer, e, set) {
+                self.free.push(set);
+            }
+        }
+    }
+
     /// A read is done with `set`: back to the list it came from.
     fn release_set(&mut self, set: usize) {
-        if set >= self.n_general {
+        if set >= self.ra_start {
+            self.queue.release_ra_set(set);
+        } else if set >= self.n_general {
             self.free_likely.push(set);
-        } else {
+        } else if !self.queue.assign_waiting(set) {
             self.free.push(set);
         }
     }
@@ -2249,7 +2481,7 @@ fn b2_merge() -> bool {
 /// sizes the pinned staging sets.
 pub mod knobs {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    /// Every shard's mirror opened (`set_mirror_ok`, at `enable_paging`).
+    /// Every routed-expert shard has a VERIFIED mirror (`set_mirror_ok`, at `enable_paging`; `mirror_covers_experts`).
     static MIRROR_OK: AtomicBool = AtomicBool::new(false);
     const MAX: u64 = u32::MAX as u64;
     fn sync_mirror_frac(k: &crate::knobs::Knob) {
@@ -2336,7 +2568,44 @@ pub mod knobs {
         /// three). 1 = the plain per-role read. Live. Whole-expert reads keep
         /// their three role threads x two drives.
         pub static ROLE_STRIPES = Knob::int("V41_B2_ROLE_STRIPES", 3, 1, 8).alias("role_stripes");
+        /// `V41_B2_READAHEAD_SETS` (default 8, 0..=32; 0 = off: readahead words take
+        /// the general path as before), key `readahead_sets`: staging sets reserved
+        /// for the hub's prefill read-ahead words (docs/v41/B2_READAHEAD_LANE_DESIGN.md
+        /// 2.3; ~32 MB pinned each). STARTUP ONLY (allocated at load).
+        pub static READAHEAD_SETS = Knob::int("V41_B2_READAHEAD_SETS", 8, 0, 32).alias("readahead_sets");
+        /// `V41_B2_READAHEAD_PAR` (default 2, 1..=4), key `readahead_par`: ACTIVE
+        /// readahead readers (design 2.3; `B2_READAHEAD_THREADS` are spawned, the
+        /// rest sit out). Live.
+        pub static READAHEAD_PAR = Knob::int("V41_B2_READAHEAD_PAR", 2, 1, 4).alias("readahead_par");
+        /// `V41_B2_READAHEAD_PAUSE` (default on), key `readahead_pause`: a readahead
+        /// read's 1 MB chunks pause while a demand or certain read runs (design 2.3);
+        /// off = unchunked, competing with them on the drives. Live.
+        pub static READAHEAD_PAUSE = Knob::flag("V41_B2_READAHEAD_PAUSE", true).alias("readahead_pause");
+        /// `V41_B2_READAHEAD_QUEUE` (default 192, 1..=4096), key `readahead_queue`:
+        /// queued (not started) readahead words at most; the oldest beyond it are
+        /// dropped (`PfQueue::trim_readahead`). Live.
+        pub static READAHEAD_QUEUE = Knob::int("V41_B2_READAHEAD_QUEUE", 192, 1, 4096).alias("readahead_queue");
+        /// `V41_B2_LAND_POLL` (default on), key `land_poll`: land completed
+        /// background reads in `run_path`'s GPU-drain poll and while idle (design
+        /// 2.2), not only at the next `ensure` / in the park loop. Live.
+        pub static LAND_POLL = Knob::flag("V41_B2_LAND_POLL", true).alias("land_poll");
+        /// `V41_B2_LAND_MAX_PER_POLL` (default 4, 1..=64), key `land_max_per_poll`:
+        /// completed reads the IDLE landing point lands per 1 ms slice (each ~0.3-0.5 ms;
+        /// the GPU-drain poll lands one per call, re-checking the GPU between). Live.
+        pub static LAND_MAX_PER_POLL = Knob::int("V41_B2_LAND_MAX_PER_POLL", 4, 1, 64).alias("land_max_per_poll");
     }
+    /// Readahead staging sets to allocate at load (design 2.3; 0 = off).
+    pub fn readahead_sets() -> usize { READAHEAD_SETS.usize() }
+    /// Active readahead readers (design 2.3).
+    pub fn readahead_par() -> usize { READAHEAD_PAR.usize() }
+    /// Readahead chunks pause for demand / certain reads.
+    pub fn readahead_pause() -> bool { READAHEAD_PAUSE.on() }
+    /// Queued readahead words at most.
+    pub fn readahead_queue() -> usize { READAHEAD_QUEUE.usize() }
+    /// The prompt landing points are on (design 2.2).
+    pub fn land_poll() -> bool { LAND_POLL.on() }
+    /// Landings per landing point (design 2.2).
+    pub fn land_max_per_poll() -> usize { LAND_MAX_PER_POLL.usize() }
     /// Two-phase landing (design 3.4).
     pub fn land_two_phase() -> bool { LAND_TWO_PHASE.on() }
     /// LIKELY reads fetch gate/up only (design 3.4) -- only WITH the two-phase
@@ -2409,7 +2678,7 @@ pub mod knobs {
     /// nor wait behind certain ones; and a request never waits on a
     /// speculative read already running on the E100 -- it reads the expert
     /// itself from the SN5000 and the late copy is discarded on landing.
-    /// Needs a usable mirror on EVERY shard (`set_mirror_ok`); otherwise it
+    /// Needs a verified mirror on every EXPERT shard (`set_mirror_ok`); otherwise it
     /// is `split` (a mirror-only read would silently fall back to the primary).
     /// Decode victims one prefill phase may take before it evicts its own
     /// oldest pages (mode-aware eviction, `V41_B2_MODE_EVICT`); read at the
@@ -2472,6 +2741,8 @@ pub mod knobs {
             if prefill_route_split() { "split" } else { "mirror" }, u8::from(fast_chain()), prefill_budget(), u8::from(encoder_victims_first()),
             nursery(), nursery_lanes(), u8::from(likely_pause_for_certain()))
             + &format!(" land_two_phase={} likely_gateup_only={} role_stripes={}", u8::from(land_two_phase()), u8::from(likely_gateup_only()), role_stripes())
+            + &format!(" readahead_sets={} (startup) readahead_par={} readahead_pause={} readahead_queue={} land_poll={} land_max_per_poll={}",
+                readahead_sets(), readahead_par(), u8::from(readahead_pause()), readahead_queue(), u8::from(land_poll()), land_max_per_poll())
     }
 }
 
@@ -2522,6 +2793,9 @@ fn b2_prefetch_reserve() -> usize {
     });
     *R
 }
+
+/// Readahead reader threads spawned (the active count is `knobs::readahead_par`, live).
+const B2_READAHEAD_THREADS: usize = 4;
 
 /// Staging sets reserved for LIKELY (hint) reads when the nursery is on
 /// (design 3.2: a reserved pair, so hints never contend with restores and
@@ -2684,6 +2958,8 @@ pub struct ExpertShard {
     /// Prefetch staging sets before the reader thread starts (it starts on
     /// the first hint, once the shard sits at its final address).
     pf_stages_spare: Vec<[PinnedBuffer<u8>; 3]>,
+    /// How many of `pf_stages_spare` (the LAST ones) are READAHEAD sets (design 2.3).
+    pf_ra_sets: usize,
     /// Shard-wide paging pool. `None` until `enable_paging`.
     pool: Option<ShardPool>,
 }
@@ -3556,7 +3832,19 @@ impl EarlyPaged {
 /// `(layer, e)` pairs a victim search must not take besides the hub's pins
 /// and the pass's own wanted ids: a parked request's picks (`parked_pins`)
 /// and the early-page `pinned` set.
+///
+/// SORTED and DEDUPLICATED (the victim scan tests membership by binary search: design
+/// docs/v41/B2_READAHEAD_LANE_DESIGN.md 2.1 -- a background landing's linear test against an undeduplicated parked list
+/// of up to ~6K picks cost ~5.7 ms per landing, measured 10-11). Build with `extra_pins`.
 type ExtraPins<'a> = &'a [(u32, u32)];
+
+/// `pinned` + `parked_pins` as an `ExtraPins` set: sorted, deduplicated.
+fn extra_pins(pinned: &[(u32, u32)], parked: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut v: Vec<(u32, u32)> = pinned.iter().chain(parked.iter()).copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
 
 /// A bounded ring of request seqs seen once (`likely_words_in`: a frame's
 /// LIKELY words are applied at its first sight -- arrival or dequeue -- and
@@ -3797,7 +4085,7 @@ impl ShardPool {
             let key = match self.owner_of[sl] {
                 None => (0u8, 0u64),
                 Some((ol, oe)) => {
-                    if (ol == want_layer && want.contains(&oe)) || extra.contains(&(ol, oe)) || self.nursery_protected((ol, oe)) {
+                    if (ol == want_layer && want.contains(&oe)) || extra.binary_search(&(ol, oe)).is_ok() || self.nursery_protected((ol, oe)) {
                         continue;
                     }
                     let (at, tick) = self.nursery_land[sl];
@@ -4126,6 +4414,7 @@ impl ShardPool {
         ignore_hub_pins: bool,
         prefill_mode: bool,
     ) -> Option<u32> {
+        debug_assert!(extra.windows(2).all(|w| w[0] < w[1]), "ExtraPins must be sorted and deduplicated (extra_pins)");
         let n = self.owner_of.len() as u32;
         let range = range.start.min(n)..range.end.min(n);
         // Mode-aware eviction: a prefill-mode search in a prefill phase ranks by
@@ -4142,7 +4431,7 @@ impl ShardPool {
             let ok = match self.owner_of[sl as usize] {
                 Some((ol, oe)) => {
                     if (ol == want_layer && want.contains(&oe))
-                        || extra.contains(&(ol, oe))
+                        || extra.binary_search(&(ol, oe)).is_ok()
                         || (!ignore_hub_pins && self.pins.is_pinned(ol, oe))
                     {
                         false
@@ -5170,7 +5459,9 @@ impl ExpertShard {
         // The reserved pair is the LAST two sets (`B2Prefetch::n_general`).
         let mut pf_stages: Vec<[PinnedBuffer<u8>; 3]> = Vec::new();
         let n_likely_sets = if knobs::nursery() > 0 { B2_LIKELY_SETS } else { 0 };
-        for _ in 0..b2_prefetch_sets() + n_likely_sets {
+        // READAHEAD sets (design 2.3): the last `readahead_sets`, after the LIKELY pair.
+        let n_ra_sets = knobs::readahead_sets();
+        for _ in 0..b2_prefetch_sets() + n_likely_sets + n_ra_sets {
             pf_stages.push([
                 PinnedBuffer::<u8>::new_with_flags(3 * bpe3[0] + 4 * 4096, HIP_HOST_MALLOC_NON_COHERENT)?,
                 PinnedBuffer::<u8>::new_with_flags(bpe3[1] + 4 * 4096, HIP_HOST_MALLOC_NON_COHERENT)?,
@@ -5198,6 +5489,7 @@ impl ExpertShard {
             stages,
             prefetch: None,
             pf_stages_spare: pf_stages,
+            pf_ra_sets: n_ra_sets,
             direct,
             pool: None,
             pinned: Vec::new(),
@@ -5310,6 +5602,10 @@ impl ExpertShard {
             return dropped_words;
         }
         let likely = likely && !certain && self.pool.as_ref().is_some_and(|p| p.nursery_target > 0);
+        // READAHEAD (design 2.3): a hub prefill read-ahead word -- prefill-class,
+        // not a request's own pick (`stage`), not certain / LIKELY / down-only.
+        // Only with readahead sets; else the general path as before.
+        let readahead_word = prefill && !certain && !stage && !likely && !down_only;
         // Mode-aware eviction: a prefill request's own early-page / park reads
         // land PREFILL-class even with staging off (they used to land
         // decode-class and search the global minimum = prefill's own pages).
@@ -5321,7 +5617,13 @@ impl ExpertShard {
             if self.pf_stages_spare.is_empty() {
                 return words.to_vec();
             }
-            let n_par_q = b2_prefetch_par().min(self.pf_stages_spare.len().max(1));
+            // The READAHEAD sets (the last `pf_ra_sets`) and their readers are
+            // outside the general reader arithmetic (design 2.3).
+            let n_ra = self.pf_ra_sets.min(self.pf_stages_spare.len().saturating_sub(1));
+            if n_ra < self.pf_ra_sets {
+                eprintln!("expertd: readahead_sets={} covers every staging set: {n_ra} readahead + 1 general", self.pf_ra_sets);
+            }
+            let n_par_q = b2_prefetch_par().min(self.pf_stages_spare.len().saturating_sub(n_ra).max(1));
             let queue = std::sync::Arc::new(PfQueue::with_readers(n_par_q.saturating_sub(b2_prefetch_reserve()), n_par_q));
             let _ = PF_QUEUE.set(std::sync::Arc::clone(&queue));
             v4flash_core::io_throttle::set_chunk_bytes(b2_spec_chunk_bytes());
@@ -5336,34 +5638,47 @@ impl ExpertShard {
             let direct = self.direct;
             let gpu_repack = self.repack.is_some();
             let bpe = [self.routed.gate_bytes_per_expert, self.routed.up_bytes_per_expert, self.routed.down_bytes_per_expert];
-            let n_par = b2_prefetch_par().min(stages.len().max(1));
-            let mut readers = Vec::with_capacity(n_par);
-            for _ in 0..n_par {
+            let n_par = b2_prefetch_par().min(stages.len().saturating_sub(n_ra).max(1));
+            let n_ra_par = if n_ra > 0 { B2_READAHEAD_THREADS } else { 0 };
+            let n = stages.len();
+            // The reserved LIKELY pair (if any) comes before the READAHEAD sets,
+            // which are the LAST `n_ra` (`load`); their free list is the queue's.
+            let ra_start = n - n_ra;
+            queue.set_ra_free((ra_start..n).collect());
+            let done_ready = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut readers = Vec::with_capacity(n_par + n_ra_par);
+            for i in 0..n_par + n_ra_par {
+            // Readers `n_par..` are READAHEAD readers (design 2.3, `pop_role`).
+            let ra_reader = (i >= n_par).then(|| i - n_par);
             let queue_r = std::sync::Arc::clone(&queue);
             let tx_done = tx_done.clone();
             let ptrs = ptrs.clone();
             let owner = std::sync::Arc::clone(&owner);
-            readers.push(std::thread::Builder::new().name("b2-prefetch".into()).spawn(move || {
+            let done_ready_r = std::sync::Arc::clone(&done_ready);
+            readers.push(std::thread::Builder::new().name(if ra_reader.is_some() { "b2-readahead" } else { "b2-prefetch" }.into()).spawn(move || {
                 let ptrs = ptrs;
                 loop {
                     let urgency = knobs::route_urgency();
-                    let Some(PfJob { layer, e, set, certain, stage, own_prefill, prefill, restore, likely, roles, t_hint }) = queue_r.pop_mode(urgency) else { break };
+                    let Some(PfJob { layer, e, set, certain, stage, own_prefill, prefill, restore, likely, roles, readahead, t_hint }) = queue_r.pop_role(urgency, ra_reader) else { break };
                     let ev_on = super::evtrace::enabled();
                     let ev_t_pop = if ev_on { super::evtrace::now() } else { f64::NAN };
                     let mut ev_yield_ns = 0u64;
-                    let mut done = PfFinish { q: &queue_r, certain, likely, spec_key: (urgency && !certain).then_some((layer, e)) };
-                    // A LIKELY job never yields (design 3.2: it pops regardless
-                    // of running certain reads; its chunks may pause instead),
-                    // but a promotion that landed after its pop still turns it
-                    // certain here, like a yielding speculative job's.
-                    if likely && !certain && queue_r.is_urgent(layer, e) {
-                        queue_r.reclassify_certain(true);
+                    let readahead = readahead && !certain;
+                    let mut done = PfFinish { q: &queue_r, certain, likely, readahead, spec_key: (urgency && !certain).then_some((layer, e)) };
+                    // A LIKELY or READAHEAD job never yields (design 3.2 / 2.3:
+                    // it pops regardless of running certain reads; its chunks
+                    // may pause instead), but a promotion that landed after its
+                    // pop still turns it certain here, like a yielding
+                    // speculative job's.
+                    if (likely || readahead) && !certain && queue_r.is_urgent(layer, e) {
+                        queue_r.reclassify_certain_cls(likely, readahead);
                         done.certain = true;
                         done.likely = false;
+                        done.readahead = false;
                     }
                     // Urgency routing: a speculative read goes to the OTHER
                     // drive from demand reads, so it neither yields nor chunks.
-                    if !certain && !likely && !urgency {
+                    if !certain && !likely && !readahead && !urgency {
                         // Yield the drives to demand misses (bounded: a hint that
                         // waits longer than a layer is late anyway) -- unless a
                         // request needs this very expert, in which case it IS the
@@ -5411,8 +5726,12 @@ impl ExpertShard {
                         (true, true, false) => v4flash_core::hf_v41::ExpertRoute::mirror_only(),
                         (true, false, false) => v4flash_core::hf_v41::ExpertRoute::primary_only(),
                     };
-                    let tok = pause_token(layer, e, done.likely);
-                    let chunked = !done.certain && !urgency && (!done.likely || knobs::likely_pause_for_certain());
+                    // A READAHEAD read pauses for demand / certain reads (design
+                    // 2.3, review r1 MAJOR-1a), with the LIKELY rule, under
+                    // `knobs::readahead_pause` (live; off = unchunked).
+                    let tok = pause_token(layer, e, done.likely || done.readahead);
+                    let chunked = !done.certain && !urgency
+                        && if done.readahead { knobs::readahead_pause() } else { !done.likely || knobs::likely_pause_for_certain() };
                     v4flash_core::io_throttle::set_background(chunked.then_some(tok));
                     let r = Self::read_miss_into(&owner, direct, gpu_repack, layer, e, bpe, b0, b1, b2, route, roles);
                     v4flash_core::io_throttle::set_background(None);
@@ -5433,27 +5752,31 @@ impl ExpertShard {
                     let likely_done = done.likely;
                     drop(done);
                     let msg = match r {
-                        Ok((offs, coalesced)) => Ok(PfDone { layer, e, set, stage, prefill, restore, likely: likely_done, roles, offs, coalesced, queue_ns, read_ns, ev }),
+                        Ok((offs, coalesced)) => Ok(PfDone { layer, e, set, stage, prefill, restore, likely: likely_done, readahead, roles, offs, coalesced, queue_ns, read_ns, ev }),
                         Err(err) => Err((set, layer, e, format!("{err:#}"))),
                     };
+                    // Before the send: the receiver decrements after its receive.
+                    done_ready_r.fetch_add(1, std::sync::atomic::Ordering::Release);
                     if tx_done.send(msg).is_err() {
+                        done_ready_r.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         break;
                     }
                 }
             }).expect("spawn b2-prefetch"));
             }
-            let n = stages.len();
-            // The reserved LIKELY pair (if any) is the LAST sets (`load`).
-            let n_general = if self.pool.as_ref().is_some_and(|p| p.nursery_target > 0) { n.saturating_sub(B2_LIKELY_SETS).max(1) } else { n };
+            let n_general = if self.pool.as_ref().is_some_and(|p| p.nursery_target > 0) { ra_start.saturating_sub(B2_LIKELY_SETS).max(1) } else { ra_start };
             self.prefetch = Some(B2Prefetch {
-                queue, rx_done, readers, stages, free: (0..n_general).collect(), free_likely: (n_general..n).collect(), n_general,
+                queue, rx_done, readers, stages, free: (0..n_general).collect(), free_likely: (n_general..ra_start).collect(), n_general,
+                ra_start, done_ready,
                 pending: Default::default(), hinted: 0, admitted: 0, dropped: 0, waited: 0, promoted: 0, queue_ns: 0, read_ns: 0, n_read: 0,
+                ra_hinted: 0, ra_dropped: 0,
             });
-            eprintln!("expertd: look-ahead prefetch ON ({n_general} staging sets + {} reserved for LIKELY reads, {n_par} readers)", n - n_general);
+            eprintln!("expertd: look-ahead prefetch ON ({n_general} staging sets + {} reserved for LIKELY reads, {n_par} readers; {n_ra} readahead sets, {n_ra_par} readahead readers, {} active (live))", ra_start - n_general, knobs::readahead_par());
         }
         let pool = self.pool.as_mut().unwrap();
         let pf = self.prefetch.as_mut().unwrap();
         let reserve = b2_prefetch_reserve();
+        let readahead = readahead_word && pf.ra_start < pf.stages.len();
         for (i, &w) in words.iter().enumerate() {
             let restore = stamps.get(i).copied().unwrap_or(0);
             let key = ((w >> 16) as u32, (w & 0xFFFF) as u32);
@@ -5471,6 +5794,7 @@ impl ExpertShard {
                 // speculative queue.
                 if certain && pf.queue.promote(key.0, key.1) {
                     pf.promoted += 1;
+                    pf.feed_promoted(key.0, key.1);
                 }
                 continue;
             }
@@ -5478,8 +5802,9 @@ impl ExpertShard {
             // take one of the last reserved sets is dropped (it is retried by
             // whoever wants it next); a certain word may use any set; a LIKELY
             // word takes its reserved pair first (`pick_set`).
-            let Some(set) = pick_set(&mut pf.free, &mut pf.free_likely, certain, likely, reserve) else {
+            let Some(set) = pick_set_ra(&mut pf.free, &mut pf.free_likely, certain, likely, readahead, reserve) else {
                 pf.dropped += 1;
+                pf.ra_dropped += u64::from(readahead);
                 if likely {
                     pool.nc.drops += 1;
                 }
@@ -5488,11 +5813,24 @@ impl ExpertShard {
             };
             pf.pending.insert(key);
             pf.hinted += 1;
+            pf.ra_hinted += u64::from(readahead);
             // A LIKELY read fetches gate/up only under `likely_gateup_only`
             // (design 3.4: a PARTIAL nursery entry, 2/3 of the bytes); a
             // down-only read completes a partial entry.
             let roles = if down_only { ROLE_DOWN } else if likely && knobs::likely_gateup_only() { ROLES_GATEUP } else { ROLES_ALL };
-            pf.queue.push(PfJob { layer: key.0, e: key.1, set, certain, stage, own_prefill, prefill, restore, likely, roles, t_hint: std::time::Instant::now() });
+            pf.queue.push(PfJob { layer: key.0, e: key.1, set, certain, stage, own_prefill, prefill, restore, likely, roles, readahead, t_hint: std::time::Instant::now() });
+        }
+        // Readahead words wait for a reader, not a set: bound the queue (oldest out).
+        if readahead {
+            for key in pf.queue.trim_readahead(knobs::readahead_queue()) {
+                pf.pending.remove(&key);
+                // Dropped, not hinted (as a word refused at arrival used to be).
+                pf.hinted -= 1;
+                pf.ra_hinted -= 1;
+                pf.dropped += 1;
+                pf.ra_dropped += 1;
+                dropped_words.push((key.0 << 16) | key.1);
+            }
         }
         dropped_words
     }
@@ -5550,6 +5888,35 @@ impl ExpertShard {
         self.admit_prefetched(layer, &[])
     }
 
+    /// PROMPT LANDING (design 2.2): land at most `max` completed background
+    /// reads now, protecting `pins` (an `ExtraPins` set the caller built ONCE:
+    /// `extra_pins`, the current pass's picks + `parked_pins`) and nothing
+    /// else. Never waits. For `run_path`'s GPU-drain poll and the idle wait;
+    /// leaves the `ensure` bookkeeping (`ev_admit`, page time) alone. Returns
+    /// the reads received.
+    pub fn land_completed(&mut self, layer: u32, pins: &[(u32, u32)], max: usize) -> eyre::Result<u64> {
+        Ok(self.admit_prefetched_core(layer, &[], pins, max)?[1])
+    }
+
+    /// A completed background read waits to be landed (an atomic load: the
+    /// gate of the ~20 us drain poll, design 2.2).
+    pub fn prefetch_done_ready(&self) -> bool {
+        self.prefetch.as_ref().is_some_and(|pf| pf.done_ready.load(std::sync::atomic::Ordering::Acquire) > 0)
+    }
+
+    /// Background reads queued, running or awaiting their landing.
+    pub fn prefetch_outstanding(&self) -> bool {
+        self.prefetch.as_ref().is_some_and(|pf| !pf.pending.is_empty())
+    }
+
+    /// `(readahead hinted, readahead dropped, running, queued)` (design 2.3).
+    pub fn readahead_stats(&self) -> Option<(u64, u64, usize, usize)> {
+        self.prefetch.as_ref().filter(|pf| pf.ra_start < pf.stages.len()).map(|pf| {
+            let [r, q] = pf.queue.counts_readahead();
+            (pf.ra_hinted, pf.ra_dropped, r, q)
+        })
+    }
+
     /// Is any of `words` (`layer << 16 | expert`) still being read by the
     /// prefetch readers (hinted, not yet admitted)?
     pub fn prefetch_pending_any(&self, words: &[u32]) -> bool {
@@ -5579,9 +5946,34 @@ impl ExpertShard {
     /// any layer. Called at the top of `ensure_layer_inner`, where nothing
     /// reads the pool. `want` protects the current layer's picks from eviction.
     fn admit_prefetched(&mut self, cur_layer: u32, want: &[u32]) -> eyre::Result<()> {
-        let pinned: Vec<(u32, u32)> = self.pinned.iter().chain(self.parked_pins.iter()).copied().collect();
-        let Some(pf) = self.prefetch.as_mut() else { return Ok(()) };
-        let Some(pool) = self.pool.as_mut() else { return Ok(()) };
+        let pinned = extra_pins(&self.pinned, &self.parked_pins);
+        let ev_admit = self.admit_prefetched_core(cur_layer, want, &pinned, usize::MAX)?;
+        // Attribute the blocking wait to the LAYER's page accounting, so the
+        // hub's `box2.page_ms` covers it and `box2.compute_ms` (service minus
+        // page) stops counting disk waits as compute. Also tracked separately
+        // in `prefetch_wait_ns` for the stats line.
+        self.ev_admit = ev_admit;
+        let wait_ns = ev_admit[0];
+        if wait_ns > 0 {
+            self.prefetch_wait_ns += wait_ns;
+            if let Some(pg) = self
+                .layers
+                .get_mut(cur_layer as usize)
+                .and_then(|l| l.as_mut())
+                .and_then(|l| l.page.as_mut())
+            {
+                pg.read_ns += wait_ns;
+            }
+        }
+        Ok(())
+    }
+
+    /// `admit_prefetched`'s loop over `pinned` (an `ExtraPins` set), receiving
+    /// at most `max` completed reads (blocking waits for `want` count too).
+    /// Returns `[wait_ns, landed, wanted, blocking, skipped]` (`ev_admit`).
+    fn admit_prefetched_core(&mut self, cur_layer: u32, want: &[u32], pinned: &[(u32, u32)], max: usize) -> eyre::Result<[u64; 5]> {
+        let Some(pf) = self.prefetch.as_mut() else { return Ok([0; 5]) };
+        let Some(pool) = self.pool.as_mut() else { return Ok([0; 5]) };
         let global = b2_global_pool();
         let repack = self.repack.as_ref();
         let repack_stream = self.repack_stream.as_ref();
@@ -5608,8 +6000,8 @@ impl ExpertShard {
         // `b2_read` for a background read the compute thread just handled.
         #[allow(clippy::too_many_arguments)]
         let ev_read = |d: &PfDone, slot: f64, victim: Option<(u32, u32)>, t_recv: f64, t_land0: f64, wanted: bool, blocked: bool, scan_ns: f64, repack_ns: f64, already: bool| {
-            // `src`: 1 certain at pop, 2 made certain before the read, 4 LIKELY, 3 speculative.
-            let src = if d.ev[6] == 1.0 { 1.0 } else if d.ev[7] == 1.0 { 2.0 } else if d.likely { 4.0 } else { 3.0 };
+            // `src`: 1 certain at pop, 2 made certain before the read, 4 LIKELY, 5 READAHEAD, 3 speculative.
+            let src = if d.ev[6] == 1.0 { 1.0 } else if d.ev[7] == 1.0 { 2.0 } else if d.likely { 4.0 } else if d.readahead { 5.0 } else { 3.0 };
             let (vl, ve) = victim.map_or((f64::NAN, f64::NAN), |(l, e)| (f64::from(l), f64::from(e)));
             let mut v = vec![
                 src, ev_cur_seq(), f64::from(d.layer), f64::from(d.e), slot, vl, ve, d.set as f64,
@@ -5629,6 +6021,7 @@ impl ExpertShard {
         for &e in want {
             if pf.pending.contains(&(cur_layer, e)) && pf.queue.promote(cur_layer, e) {
                 pf.promoted += 1;
+                pf.feed_promoted(cur_layer, e);
             }
         }
         // Under urgency routing a request never waits on a speculative read
@@ -5642,10 +6035,21 @@ impl ExpertShard {
         }
         let ev_skipped = want.iter().filter(|&&e| pf.pending.contains(&(cur_layer, e)) && spec_running.contains(&(cur_layer, e))).count() as u64;
         let in_flight = |pf: &B2Prefetch| wanted_in_flight(want, cur_layer, &pf.pending, &spec_running);
+        let mut n_recv = 0usize;
         loop {
+            // The bound (prompt landing points); a wanted read in flight is
+            // still waited for (`ensure` passes `usize::MAX` anyway).
             let must_wait = in_flight(pf);
+            if n_recv >= max && !must_wait {
+                break;
+            }
             let t_w = must_wait.then(std::time::Instant::now);
-            let d = match if must_wait { pf.rx_done.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected) } else { pf.rx_done.try_recv() } {
+            let got = if must_wait { pf.rx_done.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected) } else { pf.rx_done.try_recv() };
+            if got.is_ok() {
+                n_recv += 1;
+                pf.done_ready.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            let d = match got {
                 Ok(Ok(d)) => {
                     if let Some(t) = t_w { wait_ns += t.elapsed().as_nanos() as u64; }
                     if must_wait && d.layer == cur_layer && want.contains(&d.e) { pf.waited += 1; }
@@ -5717,7 +6121,7 @@ impl ExpertShard {
             // the CURRENT pass wants skips the nursery: it is a decode landing
             // into main below, counted as a land and a (direct) hit.
             if d.likely && pool.nursery_target > 0 && !ev_wanted_this {
-                let Some(victim) = pool.nursery_victim(cur_layer, want, &pinned, knobs::nursery_lanes()) else {
+                let Some(victim) = pool.nursery_victim(cur_layer, want, pinned, knobs::nursery_lanes()) else {
                     pool.nc.drops += 1;
                     pf.release_set(d.set);
                     continue;
@@ -5771,7 +6175,7 @@ impl ExpertShard {
                 continue;
             }
             let victim = if restore_stamp != 0 {
-                match pool.restore_victim(region, global, cur_layer, want, &pinned, d.layer, restore_stamp) {
+                match pool.restore_victim(region, global, cur_layer, want, pinned, d.layer, restore_stamp) {
                     Some(v) => Some(v),
                     None => {
                         pool.me.rc.stopped += 1;
@@ -5782,12 +6186,12 @@ impl ExpertShard {
                 }
             } else {
                 // Rank at the pass's CURRENT layer (landing-rank fix, design 5a): `for_layer` stays the word's layer.
-                pool.pick_victim_any_ranked(region, global, band, cur_layer, want, &pinned, d.layer, cur_layer, false, prefill_landing)
+                pool.pick_victim_any_ranked(region, global, band, cur_layer, want, pinned, d.layer, cur_layer, false, prefill_landing)
             };
             let Some(victim) = victim else {
                 if d.stage {
                     pool.sc.drops += 1;
-                } else if pool.pins.on && pool.pick_victim_any_ranked(region, global, band, cur_layer, want, &pinned, d.layer, cur_layer, true, prefill_landing).is_some() {
+                } else if pool.pins.on && pool.pick_victim_any_ranked(region, global, band, cur_layer, want, pinned, d.layer, cur_layer, true, prefill_landing).is_some() {
                     pool.pins.c.no_victim_drops += 1;
                 }
                 pf.release_set(d.set);
@@ -5839,23 +6243,7 @@ impl ExpertShard {
                     ev_scan_ns, ev_t_repack.elapsed().as_nanos() as f64, false);
             }
         }
-        // Attribute the blocking wait to the LAYER's page accounting, so the
-        // hub's `box2.page_ms` covers it and `box2.compute_ms` (service minus
-        // page) stops counting disk waits as compute. Also tracked separately
-        // in `prefetch_wait_ns` for the stats line.
-        self.ev_admit = [wait_ns, ev_landed, ev_wanted, ev_blocking, ev_skipped];
-        if wait_ns > 0 {
-            self.prefetch_wait_ns += wait_ns;
-            if let Some(pg) = self
-                .layers
-                .get_mut(cur_layer as usize)
-                .and_then(|l| l.as_mut())
-                .and_then(|l| l.page.as_mut())
-            {
-                pg.read_ns += wait_ns;
-            }
-        }
-        Ok(())
+        Ok([wait_ns, ev_landed, ev_wanted, ev_blocking, ev_skipped])
     }
 
     /// Two-phase landing (design 3.4): cumulative `[gate/up, down]` wait ns
@@ -5957,11 +6345,15 @@ impl ExpertShard {
     /// can serve any expert) and [`Self::ensure_layer`] pages in whatever the hub
     /// asks for, from this box's own disk.
     pub fn enable_paging(&mut self) -> eyre::Result<()> {
-        // `route=urgency` needs the mirror on every shard.
-        let mirror_ok = self.owner.mirror_complete();
+        // `route=urgency` needs a VERIFIED mirror (`v4flash_core::mirror_check`) on every shard holding a routed
+        // expert; a partial mirror without the hub-only Engram shards qualifies.
+        let mirror_ok = self.owner.mirror_covers_experts();
         knobs::set_mirror_ok(mirror_ok);
         if !mirror_ok && std::env::var_os("V41_EXPERT_MIRROR_DIR").is_some() {
-            eprintln!("expertd: expert mirror incomplete: route=urgency will act as route=split");
+            let (accepted, mismatched, missing) = v4flash_core::mirror_check::counters();
+            eprintln!(
+                "expertd: expert mirror does not cover every expert shard (verified {accepted}, MISMATCHED {mismatched}, missing {missing}): route=urgency will act as route=split"
+            );
         }
         for l in self.layers.iter_mut().flatten() {
             let cap = l.ids.len();
@@ -6430,7 +6822,7 @@ impl ExpertShard {
         if down_phase && !self.pool.as_ref().is_some_and(|p| ids.iter().any(|&e| (0..N_EXPERT as i32).contains(&e) && p.is_partial(layer, e as u32))) {
             return Ok(());
         }
-        let pinned: Vec<(u32, u32)> = self.pinned.iter().chain(self.parked_pins.iter()).copied().collect();
+        let pinned = extra_pins(&self.pinned, &self.parked_pins);
         // `evtrace` (`b2_ensure` + one `b2_read` per demand miss): NaN when off.
         let ev_on = super::evtrace::enabled();
         let nan = f64::NAN;
@@ -8475,31 +8867,60 @@ pub fn serve_connection(
         // not mergeable (different layer / reply format / would exceed max_batch).
         let (mut w_merge_no_frame, mut w_merge_unmergeable, mut w_promised) = (0u64, 0u64, 0u64);
         let mut w_t0 = Instant::now();
+        // The last request's layer: the idle landing ranks its victims there.
+        let mut idle_layer = 0u32;
         loop {
             let depth_on_take = pending.len() as u64;
+            // PROMPT LANDING while idle (design 2.2): background reads in
+            // flight -> wait in 1 ms slices and land what completes.
+            let idle_land = || knobs::land_poll() && shard.prefetch_outstanding();
             let msg = if let Some(m) = pending.pop_front() {
                 m
-            } else if opts.keep_warm_us == 0 {
+            } else if opts.keep_warm_us == 0 && !idle_land() {
                 match rx_in.recv() {
                     Ok(m) => m,
                     Err(_) => break,
                 }
             } else {
-                // Wait with a timeout; on every timeout poke the GPU.
-                let period = Duration::from_micros(opts.keep_warm_us);
+                // Wait with a timeout; on every timeout poke the GPU (keep-warm)
+                // and land completed background reads (`land_poll`).
+                let warm = (opts.keep_warm_us > 0).then(|| Duration::from_micros(opts.keep_warm_us));
+                let mut t_warm = Instant::now();
                 let mut got = None;
                 loop {
-                    match rx_in.recv_timeout(period) {
+                    let landing = knobs::land_poll() && shard.prefetch_outstanding();
+                    let slice = match (warm, landing) {
+                        (Some(p), true) => p.min(Duration::from_millis(1)),
+                        (Some(p), false) => p,
+                        (None, true) => Duration::from_millis(1),
+                        // Nothing to land and no keep-warm: the plain blocking receive.
+                        (None, false) => {
+                            got = rx_in.recv().ok();
+                            break;
+                        }
+                    };
+                    match rx_in.recv_timeout(slice) {
                         Ok(m) => {
                             got = Some(m);
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            exec.keep_warm()?;
-                            // Idle: the device-interval buffers still go out.
-                            exec.dev_epoch();
-                            if let Some(e2) = exec2.as_mut() {
-                                e2.dev_epoch();
+                            if landing && shard.prefetch_done_ready() {
+                                // No request in flight: only enclosing state's
+                                // pins (none at the top level) are protected.
+                                let pins = extra_pins(&shard.pinned, &shard.parked_pins);
+                                shard.land_completed(idle_layer, &pins, knobs::land_max_per_poll())?;
+                            }
+                            if let Some(p) = warm {
+                                if t_warm.elapsed() >= p {
+                                    t_warm = Instant::now();
+                                    exec.keep_warm()?;
+                                    // Idle: the device-interval buffers still go out.
+                                    exec.dev_epoch();
+                                    if let Some(e2) = exec2.as_mut() {
+                                        e2.dev_epoch();
+                                    }
+                                }
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -8631,6 +9052,7 @@ pub fn serve_connection(
             let ev_partner = partner.as_ref().map(|p| (f64::from(p.0.seq), p.1.len()));
             let outcome: eyre::Result<(RequestRecord, u32, Option<(RequestRecord, u32, AlignedBuf)>)> = (|| {
                 let req = proto::decode_request(&buf)?;
+                idle_layer = req.layer;
                 if req.n_used != N_EXPERT_USED as u32 || req.xq_bpt != XQ_BYTES_PER_TOKEN as u32 {
                     return Err(eyre!("request geometry n_used={} xq_bpt={} != {}/{}", req.n_used, req.xq_bpt, N_EXPERT_USED, XQ_BYTES_PER_TOKEN));
                 }
@@ -8731,6 +9153,8 @@ pub fn serve_connection(
                 let (exec_device, exec_rows, exec_decode_max_b) = (exec.device(), exec.rows(), exec.decode_max_b());
                 let rx_in_ref = &rx_in;
                 let pending_ref = &mut pending;
+                // The drain poll's landing pin set (built on first use).
+                let mut land_pins: Option<Vec<(u32, u32)>> = None;
                 // May THIS request be answered after ones queued behind it?
                 let may_park = req.flags & proto::REQ_FLAG_OOO != 0 && reqb.is_none();
                 let exec2_ref = &mut exec2;
@@ -8800,6 +9224,17 @@ pub fn serve_connection(
                         }
                     };
                     pull(shard, pending_ref);
+                    // PROMPT LANDING in the GPU-drain poll (design 2.2): only
+                    // when a read has completed; this request's picks (and any
+                    // enclosing park's) are never victims; the pin set is built
+                    // once per request. ONE landing per call: the poll re-checks
+                    // the GPU between calls, so a finished pass's reply waits
+                    // for at most one landing (~0.3-0.5 ms) -- which the next
+                    // request's `ensure` would otherwise have done serially.
+                    if !park && knobs::land_poll() && shard.prefetch_done_ready() {
+                        let pins = land_pins.get_or_insert_with(|| extra_pins(&cur_pins, &shard.parked_pins));
+                        shard.land_completed(req.layer, pins, 1)?;
+                    }
                     if !(park && may_park) {
                         return Ok(());
                     }
@@ -10669,7 +11104,7 @@ mod tests {
     fn prefetch_queue_priority_and_reservation() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        let job = |e: u32, certain: bool| PfJob { layer: 3, e, set: e as usize, certain, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, t_hint: Instant::now() };
+        let job = |e: u32, certain: bool| PfJob { layer: 3, e, set: e as usize, certain, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, readahead: false, t_hint: Instant::now() };
         let q = Arc::new(PfQueue::new(1));
         q.push(job(1, false));
         q.push(job(2, false));
@@ -10721,7 +11156,7 @@ mod tests {
     fn likely_queue_order_cap_and_pause_rules() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        let job = |e: u32, certain: bool, likely: bool| PfJob { layer: 4, e, set: e as usize, certain, stage: false, own_prefill: false, prefill: false, restore: 0, likely, roles: ROLES_ALL, t_hint: Instant::now() };
+        let job = |e: u32, certain: bool, likely: bool| PfJob { layer: 4, e, set: e as usize, certain, stage: false, own_prefill: false, prefill: false, restore: 0, likely, roles: ROLES_ALL, readahead: false, t_hint: Instant::now() };
         // max_spec 2, 3 readers (one reserved for certain jobs).
         let q = Arc::new(PfQueue::new(2));
         q.push(job(1, false, false)); // spec
@@ -10801,7 +11236,7 @@ mod tests {
         let u = q.pop_mode(true).unwrap();
         assert!(u.likely && q.spec_keys_snapshot().contains(&(4, 11)));
         {
-            let _f = PfFinish { q: &q, certain: false, likely: true, spec_key: Some((4, 11)) };
+            let _f = PfFinish { q: &q, certain: false, likely: true, readahead: false, spec_key: Some((4, 11)) };
         }
         assert!(q.spec_keys_snapshot().is_empty());
         assert_eq!(q.counts_likely()[0], 0.0, "PfFinish released the LIKELY reader slot");
@@ -10836,6 +11271,153 @@ mod tests {
         let mut none = Vec::new();
         let mut g = vec![0usize, 1, 2];
         assert_eq!(pick_set(&mut g, &mut none, false, true, 0), Some(2));
+    }
+
+    /// READAHEAD words queue WITHOUT a set (design 2.3, 10-11 fix): never a
+    /// general or LIKELY one; a certain readahead word is a certain word.
+    #[test]
+    fn pick_set_readahead_no_set_at_enqueue() {
+        let (mut free, mut likely) = (vec![0usize, 1, 2, 3, 4, 5], vec![6usize, 7]);
+        for _ in 0..100 {
+            assert_eq!(pick_set_ra(&mut free, &mut likely, false, false, true, 1), Some(NO_SET), "never dropped at enqueue");
+        }
+        assert_eq!((free.len(), likely.len()), (6, 2), "general and LIKELY sets untouched");
+        assert_eq!(pick_set_ra(&mut free, &mut likely, true, false, true, 1), Some(5), "certain: a general set");
+        assert_eq!(pick_set_ra(&mut free, &mut likely, false, false, false, 1), Some(4), "speculative: unchanged");
+    }
+
+    /// CERTAIN words are never dropped: with no general set free they queue
+    /// set-less, general readers skip them, and the next freed general set goes
+    /// to the OLDEST of them.
+    #[test]
+    fn certain_words_queue_setless_and_get_freed_sets() {
+        let (mut free, mut likely) = (vec![0usize], Vec::<usize>::new());
+        assert_eq!(pick_set(&mut free, &mut likely, true, false, 1), Some(0));
+        assert_eq!(pick_set(&mut free, &mut likely, true, false, 1), Some(NO_SET), "certain: queued without a set");
+        assert_eq!(pick_set(&mut free, &mut likely, false, false, 1), None, "speculative: still dropped");
+        let job = |e: u32, set: usize| PfJob { layer: 2, e, set, certain: true, stage: false, own_prefill: true, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, readahead: false, t_hint: Instant::now() };
+        let q = std::sync::Arc::new(PfQueue::with_readers(3, 4));
+        q.push(job(1, NO_SET));
+        q.push(job(2, NO_SET));
+        q.push(job(3, 7));
+        assert_eq!(q.setless_certain(), 2);
+        // A general reader skips the set-less ones.
+        let a = q.pop_role(false, None).unwrap();
+        assert_eq!((a.e, a.set), (3, 7));
+        let q2 = std::sync::Arc::clone(&q);
+        let h = std::thread::spawn(move || q2.pop_role(false, None).map(|j| (j.e, j.set)));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!h.is_finished(), "set-less certain jobs are not handed out");
+        assert!(q.assign_waiting(5));
+        assert_eq!(h.join().unwrap(), Some((1, 5)), "the oldest gets the freed set");
+        assert!(q.assign_waiting(6));
+        assert!(!q.assign_waiting(4), "none waits");
+        assert_eq!(q.pop_role(false, None).map(|j| (j.e, j.set)), Some((2, 6)));
+        // Closed: a set-less certain job is discarded, not handed out.
+        q.push(job(9, NO_SET));
+        q.close();
+        assert!(q.pop_role(false, None).is_none());
+    }
+
+    /// A promoted set-less readahead job gets a general set only while no readahead set is free (review r4 MINOR-1).
+    #[test]
+    fn assign_set_if_starved_only_when_starved() {
+        let job = |e: u32| PfJob { layer: 9, e, set: NO_SET, certain: false, stage: false, own_prefill: false, prefill: true, restore: 0, likely: false, roles: ROLES_ALL, readahead: true, t_hint: Instant::now() };
+        let q = PfQueue::with_readers(3, 4);
+        q.push(job(1));
+        q.push(job(2));
+        assert!(!q.assign_set_if_starved(9, 1, 5), "not promoted");
+        assert!(q.promote(9, 1));
+        q.set_ra_free(vec![8]);
+        assert!(!q.assign_set_if_starved(9, 1, 5), "a readahead set is free");
+        q.set_ra_free(vec![]);
+        assert!(q.assign_set_if_starved(9, 1, 5));
+        assert!(!q.assign_set_if_starved(9, 1, 4), "already has a set");
+        // A general reader takes it now, with the general set.
+        let j = q.pop_role(false, None).unwrap();
+        assert_eq!((j.e, j.set, j.certain), (1, 5, true));
+    }
+
+    /// `trim_readahead` drops the OLDEST queued not-certain readahead jobs beyond the cap, nothing else.
+    #[test]
+    fn trim_readahead_drops_oldest() {
+        let job = |e: u32, certain: bool, readahead: bool| PfJob { layer: 9, e, set: if readahead { NO_SET } else { e as usize }, certain, stage: false, own_prefill: false, prefill: readahead, restore: 0, likely: false, roles: ROLES_ALL, readahead, t_hint: Instant::now() };
+        let q = PfQueue::with_readers(3, 4);
+        for e in 0..5 {
+            q.push(job(e, false, true));
+        }
+        q.push(job(10, false, false));
+        q.push(job(11, true, false));
+        assert!(q.promote(9, 4), "readahead 4 promoted: certain, never trimmed");
+        assert_eq!(q.trim_readahead(2), vec![(9, 0), (9, 1)]);
+        assert_eq!(q.counts_readahead(), [0, 2]);
+        assert_eq!(q.trim_readahead(2), Vec::<(u32, u32)>::new());
+        assert_eq!(q.inner.lock().unwrap().jobs.len(), 5);
+    }
+
+    /// Reader ROLES (design 2.3, review r2 MINOR-A): one queue; a general
+    /// reader never takes a not-certain readahead job, a readahead reader takes
+    /// one ungated (a certain read running) and never takes another class; a
+    /// promoted readahead job is certain and either role may take it. Sets are
+    /// taken at POP from the queue's free list.
+    #[test]
+    fn pop_role_readahead_class() {
+        let job = |e: u32, certain: bool, readahead: bool| PfJob { layer: 7, e, set: if readahead { NO_SET } else { e as usize }, certain, stage: false, own_prefill: false, prefill: readahead, restore: 0, likely: false, roles: ROLES_ALL, readahead, t_hint: Instant::now() };
+        let q = std::sync::Arc::new(PfQueue::with_readers(3, 4));
+        q.set_ra_free(vec![8, 9]);
+        q.push(job(1, false, true));
+        q.push(job(2, false, true));
+        q.push(job(3, true, false));
+        q.push(job(4, false, false));
+        // General: certain 3 first, then speculative 4 (not the readahead jobs ahead of it).
+        let a = q.pop_role(false, None).unwrap();
+        assert_eq!((a.e, a.certain), (3, true));
+        // Readahead: ungated while certain 3 runs; FIFO among readahead jobs; takes a set at pop.
+        let b = q.pop_role(false, Some(0)).unwrap();
+        assert_eq!((b.e, b.readahead, b.set), (1, true, 9));
+        assert_eq!(q.counts_readahead(), [1, 1]);
+        // Under route=split speculative 4 waits for certain 3; readahead 2 is never handed to a general reader.
+        let q2 = std::sync::Arc::clone(&q);
+        let h = std::thread::spawn(move || q2.pop_role(false, None).map(|j| j.e));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!h.is_finished(), "general reader must not take readahead job 2");
+        q.finished_class(true, false, false);
+        assert_eq!(h.join().unwrap(), Some(4));
+        q.finished_class(false, false, false);
+        // Promotion: readahead 2 becomes certain (shared `promote`, MINOR-A) and a general reader takes it.
+        assert!(q.promote(7, 2));
+        let c = q.pop_role(false, None).unwrap();
+        assert_eq!((c.e, c.certain, c.readahead, c.set), (2, true, true, 8));
+        q.finished_class(true, false, true);
+        // The readahead reader finishing its not-certain job.
+        drop(PfFinish { q: &q, certain: false, likely: false, readahead: true, spec_key: None });
+        assert_eq!(q.counts_readahead(), [0, 0]);
+        // A readahead reader never takes another class: blocks until a readahead job arrives.
+        q.push(job(5, false, false));
+        let q3 = std::sync::Arc::clone(&q);
+        let h = std::thread::spawn(move || q3.pop_role(false, Some(0)).map(|j| (j.e, j.set)));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!h.is_finished(), "readahead reader must not take speculative job 5");
+        q.push(job(6, false, true));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!h.is_finished(), "no readahead set free: readahead job 6 waits");
+        q.release_ra_set(9);
+        assert_eq!(h.join().unwrap(), Some((6, 9)));
+        // A reader beyond the live active count (default 2) sits out.
+        q.release_ra_set(8);
+        q.push(job(12, false, true));
+        let q4 = std::sync::Arc::clone(&q);
+        let h = std::thread::spawn(move || q4.pop_role(false, Some(3)).map(|j| j.e));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(!h.is_finished(), "reader 3 is not active at readahead_par=2");
+        assert_eq!(q.pop_role(false, Some(1)).map(|j| j.e), Some(12));
+        q.close();
+        assert_eq!(h.join().unwrap(), Some(5), "closed: the reader drains the rest");
+        // Promoted while a readahead reader runs it: reclassified from the readahead count.
+        // (Readahead 6 and 12 are still "running": 2 -> 1.)
+        q.reclassify_certain_cls(false, true);
+        let g = q.inner.lock().unwrap();
+        assert_eq!((g.running_readahead, g.running_certain), (1, 1));
     }
 
     /// The wait decisions under urgency routing, as pure functions.
@@ -10885,21 +11467,21 @@ mod tests {
     fn prefetch_finish_releases_spec_key() {
         use std::time::Instant;
         let q = PfQueue::with_readers(2, 3);
-        q.push(PfJob { layer: 6, e: 1, set: 0, certain: false, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, t_hint: Instant::now() });
+        q.push(PfJob { layer: 6, e: 1, set: 0, certain: false, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, readahead: false, t_hint: Instant::now() });
         let j = q.pop_mode(true).unwrap();
         assert!(q.spec_keys_snapshot().contains(&(6, 1)));
         assert!(!q.promote(6, 1), "a running speculative key must not be promoted/urgent");
         assert!(!q.is_urgent(6, 1));
         assert_eq!(q.counts()[1], 1.0, "one speculative job running");
         {
-            let _f = PfFinish { q: &q, certain: j.certain, likely: false, spec_key: Some((j.layer, j.e)) };
+            let _f = PfFinish { q: &q, certain: j.certain, likely: false, readahead: false, spec_key: Some((j.layer, j.e)) };
         }
         assert!(q.spec_keys_snapshot().is_empty());
         assert_eq!(q.counts()[1], 0.0, "PfFinish released the reader slot");
         // Urgency cap: max_spec 2 but 3 readers -> 2 may run; with 2 readers -> 1.
         let q2 = PfQueue::with_readers(2, 2);
         for e in 0..3 {
-            q2.push(PfJob { layer: 6, e, set: 0, certain: false, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, t_hint: Instant::now() });
+            q2.push(PfJob { layer: 6, e, set: 0, certain: false, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, readahead: false, t_hint: Instant::now() });
         }
         let _a = q2.pop_mode(true).unwrap();
         let g = q2.inner.lock().unwrap();
@@ -10915,7 +11497,7 @@ mod tests {
     fn prefetch_queue_urgency_routing() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        let job = |e: u32, certain: bool| PfJob { layer: 5, e, set: e as usize, certain, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, t_hint: Instant::now() };
+        let job = |e: u32, certain: bool| PfJob { layer: 5, e, set: e as usize, certain, stage: false, own_prefill: false, prefill: false, restore: 0, likely: false, roles: ROLES_ALL, readahead: false, t_hint: Instant::now() };
         let q = Arc::new(PfQueue::new(1));
         q.push(job(1, true));
         q.push(job(2, false));
@@ -11645,6 +12227,23 @@ mod tests {
         off.me.req_last = true;
         let (_, ev) = off.claim_miss(4, 20, &[20], &[], (0, 12), true, true, true).unwrap();
         assert_eq!(ev.map(|x| x.0), Some(30));
+    }
+
+    /// `extra_pins` + binary search == the old linear `contains` on an undeduplicated, unsorted list.
+    #[test]
+    fn extra_pins_membership_matches_linear() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        for _ in 0..50 {
+            let raw: Vec<(u32, u32)> = (0..(next() % 3000)).map(|_| ((next() % 40) as u32, (next() % 384) as u32)).collect();
+            let (a, b) = raw.split_at(raw.len() / 3);
+            let set = extra_pins(a, b);
+            assert!(set.windows(2).all(|w| w[0] < w[1]));
+            for _ in 0..500 {
+                let k = ((next() % 40) as u32, (next() % 384) as u32);
+                assert_eq!(set.binary_search(&k).is_ok(), raw.contains(&k));
+            }
+        }
     }
 
     /// Evict-behind order of a LAST request's own pages (`last_sweep_rank`).
@@ -12570,7 +13169,7 @@ mod tests {
             let paged = self.paged_bits(a.layer, &sel);
             if !self.scripted && partner.is_none() && paged.iter().any(|&w| w != 0) && rng.below(3) == 0 {
                 self.st.parked += 1;
-                let parked: Vec<(u32, u32)> = Self::distinct(&sel).into_iter().map(|e| (a.layer, e)).collect();
+                let parked: Vec<(u32, u32)> = extra_pins(&[], &Self::distinct(&sel).into_iter().map(|e| (a.layer, e)).collect::<Vec<_>>());
                 let w: Vec<u32> = parked.iter().filter(|k| !self.pool.slot_of.contains_key(k)).map(|k| (k.0 << 16) | k.1).collect();
                 // The park hook: a parked prefill chunk's reads are staged.
                 self.queue_bg(&w, a.b > 16, false);

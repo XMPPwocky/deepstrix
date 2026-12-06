@@ -98,6 +98,9 @@ fn mix(layer: usize, e: usize) -> u64 {
 pub struct SplitCfg {
     /// Hub LRU slots (`n_slots - lru_lo`): what decode-hot ids and the prefill share compete for.
     pub lru_slots: usize,
+    /// Slots the filler must also leave alone (`V41_B1_PROTECT_OWNED`: `PROTECT_HEADROOM_PER_LAYER` per layer); 0 = the
+    /// original sizing.
+    pub reserve: usize,
     /// Ceiling on the per-layer filler (`filler_max()`).
     pub filler_max: usize,
     /// Per-layer head size to use when the hot set is NOT warm (`hot_set::per_layer()`).
@@ -108,10 +111,13 @@ impl SplitCfg {
     /// `min(filler_max, (lru_slots - owned_now) / encoder_layers)`: the filler never exceeds the hub's live free
     /// slots, so it displaces ~no decode-hot id by construction (review r2 finding 1).
     pub fn filler(&self, owned_now: usize) -> usize {
-        let free = self.lru_slots.saturating_sub(owned_now);
+        let free = self.lru_slots.saturating_sub(owned_now).saturating_sub(self.reserve);
         self.filler_max.min(free / NL_ENC)
     }
 }
+
+/// `V41_B1_PROTECT_OWNED`: headroom slots per layer (all layers) the filler leaves free.
+pub const PROTECT_HEADROOM_PER_LAYER: usize = 2;
 
 /// Sizes for the job-start log line and the gate (review r2).
 #[derive(Clone, Debug, Default)]
@@ -241,9 +247,70 @@ impl Drop for SplitGuard {
     }
 }
 
+/// COLD READS (`V41_PREFILL_COLD_B1`, knobs.rs): is the rule on for a prefill request with this split?
+pub fn cold_b1_on(split: Option<&Arc<PrefillSplit>>) -> bool {
+    match crate::knobs::PREFILL_COLD_B1.pick() {
+        1 => split.is_none(),
+        2 => true,
+        _ => false,
+    }
+}
+
+/// How many of a request's `n_cold` cold picks box 1 reads: `frac` of them, at most `max` (the rest stay box 2's).
+pub fn cold_b1_take(n_cold: usize, frac: f64, max: usize) -> usize {
+    ((n_cold as f64 * frac.clamp(0.0, 1.0)).floor() as usize).min(max).min(n_cold)
+}
+
+/// Cold picks since the start: computed on box 1 because it already held them / read on box 1 / left to box 2.
+static COLD_B1_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COLD_B1_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COLD_B2: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_cold(b1_free: u64, b1_read: u64, b2: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    COLD_B1_FREE.fetch_add(b1_free, Relaxed);
+    COLD_B1_READ.fetch_add(b1_read, Relaxed);
+    COLD_B2.fetch_add(b2, Relaxed);
+}
+
+/// LATE cold picks (`V41_PREFILL_COLD_ASYNC`), cumulative: joined an in-flight read (no new read) / new late reads /
+/// refused for want of a free stage (left to box 2).
+static COLD_LATE_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COLD_LATE_NEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COLD_LATE_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_late(shared: u64, new: u64, refused: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    COLD_LATE_SHARED.fetch_add(shared, Relaxed);
+    COLD_LATE_NEW.fetch_add(new, Relaxed);
+    COLD_LATE_REFUSED.fetch_add(refused, Relaxed);
+}
+
+/// (shared, new, refused) late cold picks, cumulative.
+pub fn late_totals() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COLD_LATE_SHARED.load(Relaxed), COLD_LATE_NEW.load(Relaxed), COLD_LATE_REFUSED.load(Relaxed))
+}
+
+/// (box 1 already held, box-1 reads, box-2 reads) of the cold picks, cumulative.
+pub fn cold_totals() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COLD_B1_FREE.load(Relaxed), COLD_B1_READ.load(Relaxed), COLD_B2.load(Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_take_is_bounded() {
+        assert_eq!(cold_b1_take(0, 0.5, 8), 0);
+        assert_eq!(cold_b1_take(5, 0.5, 8), 2);
+        assert_eq!(cold_b1_take(40, 0.5, 8), 8);
+        assert_eq!(cold_b1_take(40, 0.0, 8), 0);
+        assert_eq!(cold_b1_take(3, 1.0, 8), 3);
+        assert_eq!(cold_b1_take(3, 7.0, 8), 3, "frac is clamped");
+    }
 
     fn hot_head(per_layer: usize) -> impl Fn(i32, u32) -> Option<bool> {
         // A warm hot set: the `per_layer` smallest-hash ids of every layer.
@@ -255,8 +322,22 @@ mod tests {
     }
 
     #[test]
+    fn reserve_shrinks_the_filler_and_zero_keeps_the_old_sizing() {
+        // interleave 115 x 40 = 4,600 owned of 5,425 => 825 free => 41/layer (the production 41-43, 10-14) ...
+        let base = SplitCfg { reserve: 0, lru_slots: 5425, filler_max: 64, cold_head_per_layer: 115 };
+        assert_eq!(PrefillSplit::build(&base, &hot_head(115)).stats.filler, 41);
+        // ... minus the protect headroom (2 x 40 = 80) => 745 / 20 = 37 per layer: smaller, never zeroed in steady state.
+        let prot = SplitCfg { reserve: PROTECT_HEADROOM_PER_LAYER * N_LAYER as usize, ..base };
+        assert_eq!(PrefillSplit::build(&prot, &hot_head(115)).stats.filler, (825 - 80) / NL_ENC);
+        assert_eq!((825 - 80) / NL_ENC, 37);
+        // A reserve past the free slots: no filler, never an underflow.
+        let over = SplitCfg { reserve: 5000, ..base };
+        assert_eq!(PrefillSplit::build(&over, &hot_head(115)).stats.filler, 0);
+    }
+
+    #[test]
     fn deterministic_and_frozen() {
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
         let a = PrefillSplit::build(&cfg, &hot_head(103));
         let b = PrefillSplit::build(&cfg, &hot_head(103));
         assert_eq!(a.box2, b.box2);
@@ -266,26 +347,26 @@ mod tests {
     #[test]
     fn filler_is_bounded_by_live_free_slots() {
         // top: 103 x 40 = 4,120 owned, 5,041 LRU slots => free 921 => filler 46/layer (review r2: NOT 64).
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
         let s = PrefillSplit::build(&cfg, &hot_head(103));
         assert_eq!(s.stats.owned_now, 103 * N_LAYER as usize);
         assert_eq!(s.stats.filler, 46);
         // reclaimed dense window (5,425 slots): free 1,305 => capped at the knob (64) ... 1305/20 = 65 => 64.
-        let cfg = SplitCfg { lru_slots: 5425, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5425, filler_max: 64, cold_head_per_layer: 103 };
         let s = PrefillSplit::build(&cfg, &hot_head(103));
         assert_eq!(s.stats.filler, 64);
         // interleave 115 x 40 = 4,600 on 5,041 => 441 free => 22/layer.
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 64, cold_head_per_layer: 115 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 64, cold_head_per_layer: 115 };
         let s = PrefillSplit::build(&cfg, &hot_head(115));
         assert_eq!(s.stats.filler, 22);
         // owned >= slots: no filler, never underflows.
-        let cfg = SplitCfg { lru_slots: 1000, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 1000, filler_max: 64, cold_head_per_layer: 103 };
         assert_eq!(PrefillSplit::build(&cfg, &hot_head(103)).stats.filler, 0);
     }
 
     #[test]
     fn box1_keeps_its_decode_head_and_box2_gets_the_rest() {
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
         let head = hot_head(103);
         let s = PrefillSplit::build(&cfg, &head);
         for l in 0..NL_ENC {
@@ -305,7 +386,7 @@ mod tests {
     fn cold_hot_set_is_defined_not_n_slots_over_20() {
         // `owned_now = 0` would give n_slots/20 = 271/layer of filler (review r3 N1); the cold case must size from
         // `cold_head_per_layer`.
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 400, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 400, cold_head_per_layer: 103 };
         let s = PrefillSplit::build(&cfg, &|_, _| None);
         assert!(!s.stats.warm);
         assert_eq!(s.stats.owned_now, 103 * N_LAYER as usize);
@@ -330,7 +411,7 @@ mod tests {
 
     #[test]
     fn cold_head_with_a_prior_is_the_prefill_hot_ids() {
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 64, cold_head_per_layer: 115 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 64, cold_head_per_layer: 115 };
         let p = test_prior();
         let s = PrefillSplit::build_with_prior(&cfg, &|_, _| None, Some(&p));
         assert!(!s.stats.warm && s.stats.prior);
@@ -346,7 +427,7 @@ mod tests {
 
     #[test]
     fn warm_head_is_kept_and_the_filler_follows_the_prior() {
-        let cfg = SplitCfg { lru_slots: 5425, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5425, filler_max: 64, cold_head_per_layer: 103 };
         let head = hot_head(103);
         let p = test_prior();
         let s = PrefillSplit::build_with_prior(&cfg, &head, Some(&p));
@@ -389,7 +470,7 @@ mod tests {
 
     #[test]
     fn decoder_layers_are_not_covered() {
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
         let s = PrefillSplit::build(&cfg, &hot_head(103));
         assert_eq!(s.home2(CED_DECODER_START as i32, 0), None);
         assert_eq!(s.home2(N_LAYER as i32 - 1, 7), None);
@@ -399,7 +480,7 @@ mod tests {
 
     #[test]
     fn guard_installs_and_restores() {
-        let cfg = SplitCfg { lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
+        let cfg = SplitCfg { reserve: 0, lru_slots: 5041, filler_max: 64, cold_head_per_layer: 103 };
         let s = Arc::new(PrefillSplit::build(&cfg, &hot_head(103)));
         assert!(current().is_none());
         {
