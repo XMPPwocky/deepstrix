@@ -5618,6 +5618,9 @@ pub async fn accumulate_with(
                 tool_calls.push(ToolCall { id, kind: "function".into(), function: ToolCallFunction { name, arguments } });
             }
             SplitEvent::Dsml(DsmlEvent::ToolCallsEnd) => *saw_tool = true,
+            SplitEvent::Dsml(DsmlEvent::ToolCallStart { .. } | DsmlEvent::ToolCallArgs { .. }) => {
+                unreachable!("this splitter does not stream tool calls")
+            }
         }
         false
     };

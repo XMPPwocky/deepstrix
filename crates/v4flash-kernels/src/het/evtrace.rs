@@ -62,7 +62,12 @@ pub static META: Kind = Kind {
 /// Periodic system sample (`V41_EVTRACE_SYS_MS`, default 100). `dK_*` are the
 /// cumulative /proc/diskstats counters of the K-th NVMe whole disk (names in
 /// the header's `sys_devices`); `psi_*` cumulative /proc/pressure totals (us);
-/// `self_*` this process (/proc/self/io, /proc/self/status).
+/// `self_*` this process (/proc/self/io, /proc/self/status). `gK_*` are the
+/// K-th amdgpu card in /sys/class/drm order (PCI ids in the header's
+/// `sys_gpus`): core clock (Hz), power (uW), temperature (milli-C) and
+/// gpu_busy_percent; `cpu_temp_mc` is k10temp. NaN where the box has no such
+/// card or file, or with `V41_EVTRACE_SYS_GPU=0`. They are what prices the
+/// platform's clock / power limits per pass (perf swarm 12-14).
 pub static SYS: Kind = Kind {
     id: 1,
     name: "sys",
@@ -76,6 +81,9 @@ pub static SYS: Kind = Kind {
         "mem_avail_kb", "cached_kb", "dirty_kb", "writeback_kb",
         "self_read_bytes", "self_write_bytes", "self_rchar", "self_threads",
         "self_vol_ctxsw", "self_invol_ctxsw", "ctxt_total", "sample_us",
+        "g0_freq_hz", "g0_power_uw", "g0_temp_mc", "g0_busy_pct",
+        "g1_freq_hz", "g1_power_uw", "g1_temp_mc", "g1_busy_pct",
+        "cpu_temp_mc",
     ],
 };
 
@@ -385,6 +393,7 @@ pub fn init(role: &str, extras: serde_json::Value) {
         return;
     }
     let disks = nvme_disks();
+    let gpus = if env_u64("V41_EVTRACE_SYS_GPU", 1) != 0 { GpuSensors::find() } else { GpuSensors::default() };
     let kinds_json: Vec<serde_json::Value> = kinds()
         .iter()
         .map(|k| serde_json::json!({ "id": k.id, "name": k.name, "fields": k.fields }))
@@ -398,6 +407,7 @@ pub fn init(role: &str, extras: serde_json::Value) {
         "t_mono_raw_at_open": monotonic_raw_ns(),
         "t_realtime_at_open": realtime_ns(),
         "sys_devices": disks,
+        "sys_gpus": gpus.ids,
         "kinds": kinds_json,
         "extras": extras,
     });
@@ -425,7 +435,7 @@ pub fn init(role: &str, extras: serde_json::Value) {
     if period > 0 {
         let _ = std::thread::Builder::new()
             .name("evtrace-sys".into())
-            .spawn(move || sys_sampler(Duration::from_millis(period), disks));
+            .spawn(move || sys_sampler(Duration::from_millis(period), disks, gpus));
     }
     tracing::info!(role, "evtrace: on");
 }
@@ -617,7 +627,67 @@ fn kv_field(s: &str, key: &str) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
-fn sys_sampler(period: Duration, disks: Vec<String>) {
+/// The sysfs files of the sys sample's `gK_*` / `cpu_temp_mc` fields, found
+/// once at start. A missing file is `None` and samples as NaN.
+#[derive(Default)]
+struct GpuSensors {
+    /// PCI "vendor:device" per card, for the header.
+    ids: Vec<String>,
+    /// Per card: clock, power, temperature, busy percent.
+    cards: Vec<[Option<PathBuf>; 4]>,
+    cpu_temp: Option<PathBuf>,
+}
+
+impl GpuSensors {
+    fn find() -> Self {
+        let rd = |p: &Path| std::fs::read_to_string(p).map(|s| s.trim().to_string()).ok();
+        let subdirs = |p: &Path| -> Vec<PathBuf> {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            v.sort();
+            v
+        };
+        let mut out = GpuSensors::default();
+        for card in subdirs(Path::new("/sys/class/drm")) {
+            let name = card.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // cardN only (not cardN-DP-1 connectors).
+            if !name.strip_prefix("card").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let dev = card.join("device");
+            let Some(hw) = subdirs(&dev.join("hwmon")).into_iter().find(|h| rd(&h.join("name")).as_deref() == Some("amdgpu")) else {
+                continue;
+            };
+            let have = |p: PathBuf| p.exists().then_some(p);
+            out.ids.push(format!("{}:{}", rd(&dev.join("vendor")).unwrap_or_default(), rd(&dev.join("device")).unwrap_or_default()));
+            out.cards.push([
+                have(hw.join("freq1_input")),
+                have(hw.join("power1_input")).or_else(|| have(hw.join("power1_average"))),
+                have(hw.join("temp1_input")),
+                have(dev.join("gpu_busy_percent")),
+            ]);
+        }
+        out.cpu_temp = subdirs(Path::new("/sys/class/hwmon"))
+            .into_iter()
+            .find(|h| rd(&h.join("name")).as_deref() == Some("k10temp"))
+            .map(|h| h.join("temp1_input"));
+        out
+    }
+
+    fn sample(&self, v: &mut Vec<f64>) {
+        let rd = |p: &Option<PathBuf>| {
+            p.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(f64::NAN)
+        };
+        for k in 0..2 {
+            match self.cards.get(k) {
+                Some(c) => v.extend(c.iter().map(rd)),
+                None => v.extend([f64::NAN; 4]),
+            }
+        }
+        v.push(rd(&self.cpu_temp));
+    }
+}
+
+fn sys_sampler(period: Duration, disks: Vec<String>, gpus: GpuSensors) {
     loop {
         if !enabled() {
             return;
@@ -658,7 +728,11 @@ fn sys_sampler(period: Duration, disks: Vec<String>) {
         v.push(kv_field(&st, "voluntary_ctxt_switches:"));
         v.push(kv_field(&st, "nonvoluntary_ctxt_switches:"));
         v.push(kv_field(&stat, "ctxt"));
+        // `sample_us` covers everything above it; the sensor reads come after
+        // so the field keeps its meaning across trace versions.
         v.push(t0.elapsed().as_secs_f64() * 1e6);
+        gpus.sample(&mut v);
+        debug_assert_eq!(v.len(), SYS.fields.len());
         emit(&SYS, &v);
         std::thread::sleep(period.saturating_sub(t0.elapsed()));
     }
@@ -798,6 +872,26 @@ mod tests {
         let t = strings_from(id);
         assert!(t[0].len() <= STR_MAX_BYTES && long.starts_with(&t[0]));
         assert_eq!(strings_from(0)[0], "<overflow>");
+    }
+
+    /// The sensor block always fills exactly its fields of the sys sample,
+    /// with or without cards; on a box with an amdgpu card the clock reads.
+    #[test]
+    fn gpu_sensors_fill_their_fields() {
+        let n = SYS.fields.iter().filter(|f| f.starts_with("g0_") || f.starts_with("g1_") || **f == "cpu_temp_mc").count();
+        assert_eq!(n, 9);
+        assert_eq!(SYS.fields[SYS.fields.len() - n - 1], "sample_us");
+        for g in [GpuSensors::default(), GpuSensors::find()] {
+            let mut v = Vec::new();
+            g.sample(&mut v);
+            assert_eq!(v.len(), n);
+            assert_eq!(g.ids.len(), g.cards.len());
+            if let Some(c) = g.cards.first() {
+                if c[0].is_some() {
+                    assert!(v[0] > 0.0, "card 0 clock {:?}", v[0]);
+                }
+            }
+        }
     }
 
     #[test]

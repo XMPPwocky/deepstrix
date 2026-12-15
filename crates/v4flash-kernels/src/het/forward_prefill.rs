@@ -1057,6 +1057,59 @@ fn chunk_visibility(pos0: u32, b: usize, spans: &[ImageSpan]) -> eyre::Result<Op
 /// A prompt prefill that the caller drives one chunk at a time, so a scheduler can
 /// interleave batched decode steps with it (docs/v41/MULTISTREAM_DECODE_PLAN.md
 /// 5.3: chunks and decode steps are separate forwards). Numerically the same as
+thread_local! {
+    /// Pinned window-staging buffers of finished prefill jobs, kept for the next job on this (engine) thread
+    /// (`V41_LM_STAGE_KEEP`). A job used to allocate its own at its first window and free them when dropped: 320 MiB
+    /// (seed) + 96 MiB per staged Engram layer at 4096 rows, page-locked and zero-filled on the engine thread with both
+    /// GPUs and box 2 idle -- "window open" -> first pass was p50 934 ms on a job's first full window against 25 ms on
+    /// its later ones (audit 12-01), and the same allocation in the embed phase is huge-page direct compaction on box
+    /// 1's fragmented memory (swarm 12-14: 2.8 ms per MiB mean). Contents are never read before they are written: a
+    /// pass copies each unit's slot in before it reads it, exactly as a job's later windows already reuse them.
+    static STAGE_KEEP: std::cell::RefCell<Vec<v4flash_hip::PinnedBuffer<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// At most this many kept buffers: one seed + one per Engram layer.
+const STAGE_KEEP_MAX: usize = 1 + crate::config::ENGRAM_LAYERS.len();
+
+/// A pinned staging buffer of at least `need` floats: the smallest kept one that fits, else a new one.
+fn stage_keep_take(need: usize) -> eyre::Result<v4flash_hip::PinnedBuffer<f32>> {
+    let kept = STAGE_KEEP.with(|k| {
+        let mut k = k.borrow_mut();
+        let i = k.iter().enumerate().filter(|(_, p)| p.len() >= need).min_by_key(|(_, p)| p.len()).map(|(i, _)| i)?;
+        Some(k.swap_remove(i))
+    });
+    match kept {
+        Some(p) => Ok(p),
+        None => v4flash_hip::PinnedBuffer::<f32>::new(need),
+    }
+}
+
+/// Hand a staging buffer back. Kept when `V41_LM_STAGE_KEEP` is on (the largest `STAGE_KEEP_MAX`); with the knob off
+/// it and everything kept is freed.
+fn stage_keep_put(p: Option<v4flash_hip::PinnedBuffer<f32>>) {
+    STAGE_KEEP.with(|k| {
+        let mut k = k.borrow_mut();
+        if !crate::knobs::LM_STAGE_KEEP.on() {
+            k.clear();
+            return;
+        }
+        k.extend(p);
+        while k.len() > STAGE_KEEP_MAX {
+            let i = k.iter().enumerate().min_by_key(|(_, p)| p.len()).map(|(i, _)| i).expect("non-empty");
+            k.swap_remove(i);
+        }
+    });
+}
+
+impl Drop for PrefillJob {
+    fn drop(&mut self) {
+        stage_keep_put(self.seed_pin.take());
+        for p in self.engram_pin.drain(..) {
+            stage_keep_put(p);
+        }
+    }
+}
+
 /// `forward_prefill_pipelined(last_only = true)`: under CED every chunk runs the
 /// encoder range in `KvSourceOnly` and the decoder replays the last `SWA_WINDOW`
 /// rows at the end; without CED every chunk runs all layers and the last row's
@@ -1441,7 +1494,7 @@ impl HeterogeneousEngine {
                 }
             }
             tracing::info!(pos0 = job.pos0 + start as u32, rows, sub_chunks = subs.len(), cap, layer_outer = lo,
-                tokens_done = start, tokens_total = t, "prefill_lm_window open");
+                tokens_done = start, tokens_total = t, since_start_ms = job.started.elapsed().as_millis() as u64, "prefill_lm_window open");
             // LAST: no further window will open after this one -- the same planning `lm_open_window` will do from `end`,
             // at this (possibly halved) cap (design 2.1, review r2).
             let last = lm_plan_window(job.pos0, end, t, chunk_size, lane_caps, &job.image_spans, cap)?.is_none();
@@ -1748,6 +1801,8 @@ impl HeterogeneousEngine {
         self.current_device.store(-1, std::sync::atomic::Ordering::Relaxed);
         self.set_current_cached(self.dgpu.device)?;
 
+        let t_stage = std::time::Instant::now();
+        let stage_kept_before = STAGE_KEEP.with(|k| k.borrow().len());
         // Engram rows of this pass's Engram layers -> the job's pinned staging, one slot per unit (V41_LM_ENGRAM_ASYNC).
         let engram_here: Vec<usize> = crate::config::ENGRAM_LAYERS
             .iter()
@@ -1761,8 +1816,8 @@ impl HeterogeneousEngine {
             job.engram_pin.resize_with(crate::config::ENGRAM_LAYERS.len(), || None);
             for &li in &engram_here {
                 if job.engram_pin[li].as_ref().is_none_or(|p| p.len() < need) {
-                    job.engram_pin[li] = None; // free before allocating the larger one
-                    job.engram_pin[li] = Some(v4flash_hip::PinnedBuffer::<f32>::new(need)?);
+                    stage_keep_put(job.engram_pin[li].take()); // release before taking the larger one
+                    job.engram_pin[li] = Some(stage_keep_take(need)?);
                 }
                 let src: &[f32] = match (lazy, engram_win.as_deref(), job.engram_rows.as_deref()) {
                     (true, Some(w), _) => &w[li],
@@ -1785,8 +1840,8 @@ impl HeterogeneousEngine {
         if seed_async {
             let need = win_rows * h;
             if job.seed_pin.as_ref().is_none_or(|p| p.len() < need) {
-                job.seed_pin = None; // free before allocating the larger one
-                job.seed_pin = Some(v4flash_hip::PinnedBuffer::<f32>::new(need)?);
+                stage_keep_put(job.seed_pin.take()); // release before taking the larger one
+                job.seed_pin = Some(stage_keep_take(need)?);
             }
             let dst = job.seed_pin.as_mut().expect("allocated above").as_mut_slice();
             for un in &units {
@@ -1802,6 +1857,13 @@ impl HeterogeneousEngine {
                     dst[d0..d0 + h].copy_from_slice(src);
                 }
             }
+        }
+        if engram_async || seed_async {
+            // The setup interval's staging part (pinned take or allocation + the copies), one line per staging pass:
+            // `kept_before` > `kept_after` = buffers came from the keep; equal on a job's first pass = a fresh allocation.
+            tracing::info!(layer0 = a, rows = win_rows, stage_ms = format!("{:.1}", t_stage.elapsed().as_secs_f64() * 1e3),
+                since_start_ms = job.started.elapsed().as_millis() as u64, kept_before = stage_kept_before,
+                kept_after = STAGE_KEEP.with(|k| k.borrow().len()), "prefill_lm_stage");
         }
         // Rolling prefetch (P3; `V41_LM_PREFETCH` + `V41_LM_PREFETCH_AHEAD`): each unit of layer `l` queues box 2's owned,
         // non-resident experts of layers `l+1..=l+ahead` below the split, paced per request; what went out on a request is

@@ -566,6 +566,49 @@ pub async fn readyz(
 }
 
 
+/// The stream's tool-call deltas, from the scanner's tool events.
+#[derive(Default)]
+struct ToolDeltas {
+    /// The scanner streams calls (its indices are wire indices).
+    stream: bool,
+    /// Wire indices whose start delta went out when the call opened.
+    started: std::collections::HashSet<u32>,
+    /// Calls sent whole so far (the index of the next one when the scanner
+    /// is not streaming calls).
+    sent_whole: u32,
+    /// A call or the block completed: the turn finishes with `tool_calls`.
+    saw_tool: bool,
+}
+
+impl ToolDeltas {
+    fn deltas(&mut self, ev: DsmlEvent) -> Vec<ChunkDelta> {
+        match ev {
+            DsmlEvent::ToolCallStart { index, id, name } => {
+                self.started.insert(index);
+                vec![tool_call_start_delta(index, id, name)]
+            }
+            DsmlEvent::ToolCallArgs { index, fragment } => vec![tool_call_args_delta(index, fragment)],
+            DsmlEvent::ToolCall { index, id, name, arguments } => {
+                self.saw_tool = true;
+                if self.started.contains(&index) {
+                    return Vec::new(); // streamed already
+                }
+                // Not streamed: the knob is off (the scanner's index is then
+                // per block; count here), or the call has an empty name (the
+                // scanner gave it the next wire index).
+                let index = if self.stream { index } else { self.sent_whole };
+                self.sent_whole += 1;
+                vec![tool_call_start_delta(index, id, name), tool_call_args_delta(index, arguments)]
+            }
+            DsmlEvent::ToolCallsEnd => {
+                self.saw_tool = true;
+                Vec::new()
+            }
+            DsmlEvent::Text(_) => unreachable!("text is not a tool event"),
+        }
+    }
+}
+
 /// Drives the SSE stream forward: pulls `WorkerEvent`s, runs them
 /// through the DSML scanner, and pushes encoded `Event`s into `out`.
 async fn drive_sse_stream(
@@ -603,9 +646,12 @@ async fn drive_sse_stream(
     // detection.
     let scanner_tok_dsml = tok_dsml.unwrap_or(-1);
     // Reasoning / content split + the scanner, shared with `accumulate`.
-    let mut splitter = OutputSplitter::new(scanner_tok_dsml, start_in_tool_calls);
-    let mut sent_tool_index: u32 = 0;
-    let mut saw_tool = false;
+    // Tool calls stream as they are generated (name when the call opens,
+    // string arguments as they arrive) unless the knob is off: then each
+    // call goes out whole when it closes.
+    let stream_tools = crate::knobs::TOOL_CALL_STREAM.on();
+    let mut splitter = OutputSplitter::new(scanner_tok_dsml, start_in_tool_calls).stream_tool_calls(stream_tools);
+    let mut tools = ToolDeltas { stream: stream_tools, ..Default::default() };
     let mut finish_reason: &'static str = "stop";
     let mut completion_tokens: u32 = 0;
     // UTF-8 buffers per channel. Applied to *bytes the scanner emits
@@ -686,12 +732,7 @@ async fn drive_sse_stream(
                                 break;
                             }
                         }
-                        DsmlEvent::ToolCall {
-                            id: tid,
-                            name,
-                            arguments,
-                            ..
-                        } => {
+                        tool_event => {
                             // Text on the far side of a tool frame is not
                             // contiguous with the held-back tail.
                             let held = stop.flush();
@@ -700,36 +741,11 @@ async fn drive_sse_stream(
                             {
                                 return;
                             }
-                            saw_tool = true;
-                            let tc = ToolCall {
-                                id: tid,
-                                kind: "function".into(),
-                                function: ToolCallFunction { name, arguments },
-                            };
-                            if out
-                                .send(send(
-                                    tool_call_start_delta(&tc, sent_tool_index),
-                                    None,
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                            for d in tools.deltas(tool_event) {
+                                if out.send(send(d, None)).await.is_err() {
+                                    return;
+                                }
                             }
-                            if out
-                                .send(send(
-                                    tool_call_args_delta(&tc, sent_tool_index),
-                                    None,
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            sent_tool_index += 1;
-                        }
-                        DsmlEvent::ToolCallsEnd => {
-                            saw_tool = true;
                         }
                     }
                 }
@@ -740,7 +756,7 @@ async fn drive_sse_stream(
                     tracing::info!(completion_tokens = n_chunks, "stream: stop sequence matched; cancelling the generation");
                     cancel_guard.0.store(true, Ordering::Relaxed);
                     completion_tokens = n_chunks;
-                    finish_reason = if saw_tool { "tool_calls" } else { "stop" };
+                    finish_reason = if tools.saw_tool { "tool_calls" } else { "stop" };
                     break;
                 }
             }
@@ -785,48 +801,20 @@ async fn drive_sse_stream(
                                 break;
                             }
                         }
-                        DsmlEvent::ToolCall {
-                            id: tid,
-                            name,
-                            arguments,
-                            ..
-                        } => {
+                        tool_event => {
+                            // Text on the far side of a tool frame is not
+                            // contiguous with the held-back tail.
                             let held = stop.flush();
                             if !held.is_empty()
                                 && out.send(send(text_delta(held), None)).await.is_err()
                             {
                                 return;
                             }
-                            saw_tool = true;
-                            let tc = ToolCall {
-                                id: tid,
-                                kind: "function".into(),
-                                function: ToolCallFunction { name, arguments },
-                            };
-                            if out
-                                .send(send(
-                                    tool_call_start_delta(&tc, sent_tool_index),
-                                    None,
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                            for d in tools.deltas(tool_event) {
+                                if out.send(send(d, None)).await.is_err() {
+                                    return;
+                                }
                             }
-                            if out
-                                .send(send(
-                                    tool_call_args_delta(&tc, sent_tool_index),
-                                    None,
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            sent_tool_index += 1;
-                        }
-                        DsmlEvent::ToolCallsEnd => {
-                            saw_tool = true;
                         }
                     }
                 }
@@ -856,14 +844,14 @@ async fn drive_sse_stream(
                         return;
                     }
                 }
-                finish_reason = if saw_tool && !splitter.scanner().cut_by_length() {
+                finish_reason = if tools.saw_tool && !splitter.scanner().cut_by_length() {
                     "tool_calls"
                 } else {
                     finish.as_openai()
                 };
                 // A stop string in the scanner's leftovers: "stop" even
                 // when the worker hit its length cap.
-                if stop.hit() && !saw_tool {
+                if stop.hit() && !tools.saw_tool {
                     finish_reason = "stop";
                 }
             }

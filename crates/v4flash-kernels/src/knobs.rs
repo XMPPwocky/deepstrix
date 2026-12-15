@@ -712,6 +712,11 @@ crate::knobs! {
     /// the host before the first pass, one async copy per unit on the dGPU compute stream, instead of `rows` BLOCKING
     /// per-row copies that drained the device (review r6 #1: the layer 0-3 quantum's gap). Bit-identical. `0` = blocking.
     pub static LM_SEED_ASYNC = Knob::flag("V41_LM_SEED_ASYNC", true).live();
+    /// `V41_LM_STAGE_KEEP` (default ON; LIVE): keep a finished job's pinned window staging (seed + Engram, up to
+    /// ~512 MiB of host RAM at 4096-row windows; no device memory) for the next job instead of freeing it and
+    /// re-allocating at the next job's first window (0.9 s p50 of idle GPUs on a full first window). `0`: free at job
+    /// drop, as before; flipping it off frees what is kept at the next job drop.
+    pub static LM_STAGE_KEEP = Knob::flag("V41_LM_STAGE_KEEP", true).live();
     /// `V41_PREFILL_SPLIT` (default off; LIVE): the frozen encoder-layer expert split of a LONG job
     /// (`prefill_split`, design sec 4). Read once per job at its first unit; a flip affects the next long job only.
     pub static PREFILL_SPLIT = Knob::flag("V41_PREFILL_SPLIT", false).live();

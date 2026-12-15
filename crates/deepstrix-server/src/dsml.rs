@@ -394,6 +394,16 @@ pub enum DsmlEvent {
     /// Plain assistant text outside any DSML markup. Bytes are NOT
     /// UTF-8-validated — caller maintains its own cross-chunk buffer.
     Text(Vec<u8>),
+    /// An `<invoke>` opened (only from a scanner with
+    /// [`DsmlScanner::stream_tool_calls`] on, and only for a non-empty
+    /// name). `index` is the call's position on the wire; the same index is
+    /// on its `ToolCallArgs` and its closing `ToolCall`.
+    ToolCallStart { index: u32, id: String, name: String },
+    /// The next piece of a started call's `arguments` JSON text. The pieces
+    /// of one call concatenate to its closing `ToolCall`'s `arguments`
+    /// (duplicate parameter names aside: the pieces carry both, the last
+    /// wins when parsed, as in the closing event).
+    ToolCallArgs { index: u32, fragment: String },
     /// One completed `<invoke>` block.
     ToolCall {
         index: u32,
@@ -417,8 +427,14 @@ enum Frame {
     /// Inside `<｜DSML｜invoke …>…</｜DSML｜invoke>`.
     Invoke {
         index: u32,
+        id: String,
         name: String,
         params: Vec<(String, bool, String)>,
+        /// `Some(wire index)`: a `ToolCallStart` went out and the arguments
+        /// are being streamed as `ToolCallArgs`.
+        wire: Option<u32>,
+        /// Parameters whose key has been streamed.
+        n_sent: u32,
     },
 }
 
@@ -498,9 +514,25 @@ pub struct DsmlScanner {
     /// off mid-markup instead of repairing it. The handler reports
     /// finish_reason=length for the turn rather than tool_calls.
     cut_by_length: bool,
+    /// Emit `ToolCallStart` / `ToolCallArgs` as a call is generated (the SSE
+    /// path). Off: one `ToolCall` per closed invoke and nothing else.
+    stream_calls: bool,
+    /// Next wire index (streaming only): one per started call, and one per
+    /// unstarted call at its closing event.
+    next_wire: u32,
+    /// The in-flight parameter's string value is being streamed: `(wire
+    /// index, body bytes already sent)`. Its `"key":"` is out; the closing
+    /// quote goes out when the parameter ends.
+    param_streamed: Option<(u32, usize)>,
 }
 
 impl DsmlScanner {
+    /// Stream tool calls as they are generated: see [`DsmlEvent::ToolCallStart`].
+    pub fn stream_tool_calls(mut self, on: bool) -> Self {
+        self.stream_calls = on;
+        self
+    }
+
     /// True if the scanner ever encountered an unknown DSML tag and
     /// fell back to Text mode. Sticky for the lifetime of the
     /// scanner — caller queries at end-of-turn.
@@ -543,6 +575,9 @@ impl DsmlScanner {
             saw_orphan_close: false,
             halluc_buf: Vec::new(),
             cut_by_length: false,
+            stream_calls: false,
+            next_wire: 0,
+            param_streamed: None,
         }
     }
 
@@ -557,7 +592,33 @@ impl DsmlScanner {
             }
             leftover = next;
         }
+        self.stream_param_progress(&mut events);
         events
+    }
+
+    /// Send the part of a streamed string parameter's body that arrived
+    /// with this token (all but a held `<` / `</` and an incomplete UTF-8
+    /// sequence).
+    fn stream_param_progress(&mut self, events: &mut Vec<DsmlEvent>) {
+        if self.mode != Mode::ParameterBody {
+            return;
+        }
+        let Some((wire, from)) = self.param_streamed else { return };
+        let (text, upto) = lossy_from(&self.buf, from, false);
+        self.param_streamed = Some((wire, upto));
+        if !text.is_empty() {
+            events.push(DsmlEvent::ToolCallArgs { index: wire, fragment: json_string_inner(&text) });
+        }
+    }
+
+    /// End a streamed string parameter whose whole body is `body`: the rest
+    /// of the value, then the closing quote. No-op when none is streaming.
+    fn end_param_stream(&mut self, body: &[u8], events: &mut Vec<DsmlEvent>) {
+        let Some((wire, from)) = self.param_streamed.take() else { return };
+        let (text, _) = lossy_from(body, from, true);
+        let mut fragment = json_string_inner(&text);
+        fragment.push('"');
+        events.push(DsmlEvent::ToolCallArgs { index: wire, fragment });
     }
 
     /// `length_cut`: the stream ended because the token cap
@@ -666,6 +727,7 @@ impl DsmlScanner {
             self.malformed = true;
             self.frames.clear();
             self.current_param = None;
+            self.param_streamed = None;
             self.buf.clear();
             self.tail.clear();
             if !recovered_snapshot.is_empty() {
@@ -690,7 +752,7 @@ impl DsmlScanner {
                 if let Some((_, _, slot)) = self.current_param.as_mut() {
                     *slot = body;
                 }
-                self.finalize_current_param();
+                self.finalize_current_param(events);
             }
             Mode::CloseHeader => {
                 // Truncated inside a `</｜DSML｜…` header. If we came
@@ -699,7 +761,7 @@ impl DsmlScanner {
                 // markup, not content — drop it.
                 self.buf.clear();
                 self.tail.clear();
-                self.finalize_current_param();
+                self.finalize_current_param(events);
             }
             Mode::OpenHeader => {
                 // Truncated inside a `<｜DSML｜…` header. The tag never
@@ -816,8 +878,10 @@ impl DsmlScanner {
     /// innermost open invoke frame. No-op when there is no pending
     /// parameter; the parameter is dropped when no invoke frame is
     /// open to receive it.
-    fn finalize_current_param(&mut self) {
+    fn finalize_current_param(&mut self, events: &mut Vec<DsmlEvent>) {
         if let Some((name, is_string, body_bytes)) = self.current_param.take() {
+            let was_streamed = self.param_streamed.is_some();
+            self.end_param_stream(&body_bytes, events);
             let body_str = if self.param_raw {
                 String::from_utf8_lossy(&body_bytes).into_owned()
             } else if is_string {
@@ -825,10 +889,38 @@ impl DsmlScanner {
             } else {
                 dsml_param_decode_json_literal(&String::from_utf8_lossy(&body_bytes))
             };
-            if let Some(Frame::Invoke { params, .. }) = self.frames.last_mut() {
+            if let Some(Frame::Invoke { params, wire, n_sent, .. }) = self.frames.last_mut() {
                 params.push((name, is_string, body_str));
+                if let (Some(w), false) = (*wire, was_streamed) {
+                    // A value that is not streamed (JSON, or V4-Flash
+                    // markup): key and value in one piece, now.
+                    let (k, _, v) = params.last().unwrap();
+                    let mut fragment = param_key_fragment(*n_sent, k);
+                    fragment.push_str(&param_value_json(is_string, v));
+                    *n_sent += 1;
+                    events.push(DsmlEvent::ToolCallArgs { index: w, fragment });
+                }
             }
         }
+    }
+
+    /// The closing events of a popped invoke: the end of its streamed
+    /// arguments (when started), then the whole call.
+    fn emit_tool_call(&mut self, index: u32, id: String, name: String, params: &[(String, bool, String)], wire: Option<u32>, n_sent: u32, events: &mut Vec<DsmlEvent>) {
+        let index = match wire {
+            Some(w) => {
+                let fragment = if n_sent == 0 { "{}" } else { "}" };
+                events.push(DsmlEvent::ToolCallArgs { index: w, fragment: fragment.into() });
+                w
+            }
+            None if self.stream_calls => {
+                self.next_wire += 1;
+                self.next_wire - 1
+            }
+            None => index,
+        };
+        events.push(DsmlEvent::ToolCall { index, id, name, arguments: params_to_json(params) });
+        self.tool_calls_emitted += 1;
     }
 
     /// Pop every open `Frame::Invoke` off the stack (innermost first)
@@ -837,12 +929,7 @@ impl DsmlScanner {
     /// `dispatch_close` instead.
     fn close_open_invokes(&mut self, events: &mut Vec<DsmlEvent>) {
         while matches!(self.frames.last(), Some(Frame::Invoke { .. })) {
-            if let Some(Frame::Invoke {
-                index,
-                name,
-                params,
-            }) = self.frames.pop()
-            {
+            if let Some(Frame::Invoke { index, id, name, params, wire, n_sent }) = self.frames.pop() {
                 if name.is_empty() {
                     tracing::warn!(
                         index,
@@ -850,14 +937,7 @@ impl DsmlScanner {
                     );
                     continue;
                 }
-                let arguments = params_to_json(&params);
-                events.push(DsmlEvent::ToolCall {
-                    index,
-                    id: format!("call_{}", uuid::Uuid::now_v7().simple()),
-                    name,
-                    arguments,
-                });
-                self.tool_calls_emitted += 1;
+                self.emit_tool_call(index, id, name, &params, wire, n_sent, events);
             }
         }
     }
@@ -920,6 +1000,12 @@ impl DsmlScanner {
                         self.tail.truncate(self.tail.len() - run + keep);
                     }
                     self.flush_tail_to_current_mode(events);
+                    if self.mode == Mode::ParameterBody {
+                        // An opener inside a parameter body: the body is
+                        // discarded below; what was streamed of it stands.
+                        let body = std::mem::take(&mut self.buf);
+                        self.end_param_stream(&body, events);
+                    }
                     self.mode = Mode::OpenHeader;
                     self.buf.clear();
                 } else {
@@ -1031,7 +1117,7 @@ impl DsmlScanner {
             if is_close {
                 self.dispatch_close(&head_str, events);
             } else {
-                self.dispatch_open(&head_str);
+                self.dispatch_open(&head_str, events);
             }
             return leftover;
         }
@@ -1054,7 +1140,7 @@ impl DsmlScanner {
     /// Parse an opening-tag header (already with the leading
     /// `<｜DSML｜` stripped and the trailing `>` consumed). The
     /// header is one of: `tool_calls`, `invoke …`, `parameter …`.
-    fn dispatch_open(&mut self, head: &str) {
+    fn dispatch_open(&mut self, head: &str, events: &mut Vec<DsmlEvent>) {
         let trimmed = head.trim_start();
         if trimmed.starts_with("tool_calls") || trimmed.starts_with("calls") {  // V4-Flash `tool_calls`, V4.1 ` calls`
             self.halluc_buf.clear();
@@ -1084,10 +1170,21 @@ impl DsmlScanner {
                 }
                 _ => 0,
             };
+            let id = format!("call_{}", uuid::Uuid::now_v7().simple());
+            let wire = (self.stream_calls && !name.is_empty()).then(|| {
+                self.next_wire += 1;
+                self.next_wire - 1
+            });
+            if let Some(index) = wire {
+                events.push(DsmlEvent::ToolCallStart { index, id: id.clone(), name: name.clone() });
+            }
             self.frames.push(Frame::Invoke {
                 index: next_invoke_index,
+                id,
                 name,
                 params: Vec::new(),
+                wire,
+                n_sent: 0,
             });
             self.mode = Mode::Text;
             return;
@@ -1097,6 +1194,22 @@ impl DsmlScanner {
             let is_string = attr("string")
                 .map(|s| s == "true")
                 .unwrap_or(true);
+            // A parameter still pending here (its close tag was unknown) is
+            // replaced below; a streamed value of it ends with what it had.
+            let pending = self.current_param.take().map(|(_, _, b)| b).unwrap_or_default();
+            self.end_param_stream(&pending, events);
+            // A V4.1 string value is the model's raw text: stream it. (JSON
+            // values and V4-Flash markup go out whole when the parameter
+            // ends: they are parsed / un-escaped first.)
+            if raw && is_string {
+                if let Some(Frame::Invoke { wire: Some(w), n_sent, .. }) = self.frames.last_mut() {
+                    let mut fragment = param_key_fragment(*n_sent, &name);
+                    fragment.push('"');
+                    *n_sent += 1;
+                    self.param_streamed = Some((*w, 0));
+                    events.push(DsmlEvent::ToolCallArgs { index: *w, fragment });
+                }
+            }
             self.current_param = Some((name, is_string, Vec::new()));
             self.param_raw = raw;
             self.buf.clear();
@@ -1116,7 +1229,7 @@ impl DsmlScanner {
             // and close any still-open invokes before closing the
             // block, so `…<parameter …>body</tool_calls>` still yields
             // the tool call.
-            self.finalize_current_param();
+            self.finalize_current_param(events);
             self.close_open_invokes(events);
             match self.frames.pop() {
                 Some(Frame::ToolCalls { next_invoke_index })
@@ -1163,22 +1276,10 @@ impl DsmlScanner {
             // Repair (upstream mode 2): a missing `</parameter>` right
             // before `</invoke>` leaves current_param pending —
             // finalize it into this invoke first.
-            self.finalize_current_param();
+            self.finalize_current_param(events);
             if matches!(self.frames.last(), Some(Frame::Invoke { .. })) {
-                if let Some(Frame::Invoke {
-                    index,
-                    name,
-                    params,
-                }) = self.frames.pop()
-                {
-                    let arguments = params_to_json(&params);
-                    events.push(DsmlEvent::ToolCall {
-                        index,
-                        id: format!("call_{}", uuid::Uuid::now_v7().simple()),
-                        name,
-                        arguments,
-                    });
-                    self.tool_calls_emitted += 1;
+                if let Some(Frame::Invoke { index, id, name, params, wire, n_sent }) = self.frames.pop() {
+                    self.emit_tool_call(index, id, name, &params, wire, n_sent, events);
                 }
             } else {
                 // Orphan `</invoke>` — no matching open frame. Don't
@@ -1196,7 +1297,7 @@ impl DsmlScanner {
         if trimmed.starts_with("parameter") {
             // Finalise the current parameter (body was stashed when
             // we left ParameterBody → CloseHeader).
-            self.finalize_current_param();
+            self.finalize_current_param(events);
             self.mode = Mode::Text;
             return;
         }
@@ -1313,23 +1414,73 @@ fn dsml_param_decode_json_literal(s: &str) -> String {
     s.replace("\\u003c", "<")
 }
 
+/// A parameter's value in the call's `arguments`: a string, or (for
+/// `string="false"`) the JSON it parses to -- a JSON string of the raw body
+/// when it does not parse.
+fn param_value(is_string: bool, body: &str) -> serde_json::Value {
+    if is_string {
+        return serde_json::Value::String(body.to_string());
+    }
+    serde_json::from_str::<serde_json::Value>(body.trim()).unwrap_or_else(|_| serde_json::Value::String(body.to_string()))
+}
+
 fn params_to_json(params: &[(String, bool, String)]) -> String {
     let mut map = serde_json::Map::new();
     for (k, is_string, body) in params {
-        if *is_string {
-            map.insert(k.clone(), serde_json::Value::String(body.clone()));
-        } else {
-            match serde_json::from_str::<serde_json::Value>(body.trim()) {
-                Ok(v) => {
-                    map.insert(k.clone(), v);
-                }
-                Err(_) => {
-                    map.insert(k.clone(), serde_json::Value::String(body.clone()));
+        map.insert(k.clone(), param_value(*is_string, body));
+    }
+    serde_json::Value::Object(map).to_string()
+}
+
+/// [`param_value`] as [`params_to_json`] writes it.
+fn param_value_json(is_string: bool, body: &str) -> String {
+    param_value(is_string, body).to_string()
+}
+
+/// The streamed text that opens parameter number `n_sent` of a call:
+/// `{"key":` for the first, `,"key":` after.
+fn param_key_fragment(n_sent: u32, key: &str) -> String {
+    let mut s = String::from(if n_sent == 0 { "{" } else { "," });
+    s.push_str(&serde_json::Value::String(key.to_string()).to_string());
+    s.push(':');
+    s
+}
+
+/// `s` as the inside of a JSON string (serde_json's escapes, no quotes).
+fn json_string_inner(s: &str) -> String {
+    let q = serde_json::Value::String(s.to_string()).to_string();
+    q[1..q.len() - 1].to_string()
+}
+
+/// `String::from_utf8_lossy(body)` taken in steps: the text of
+/// `body[from..]` and how far it reached. Unless `last`, an incomplete
+/// sequence at the end is left for the next step (the bytes that complete it
+/// have not arrived).
+fn lossy_from(body: &[u8], mut from: usize, last: bool) -> (String, usize) {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(&body[from..]) {
+            Ok(s) => {
+                out.push_str(s);
+                return (out, body.len());
+            }
+            Err(e) => {
+                let valid = from + e.valid_up_to();
+                out.push_str(std::str::from_utf8(&body[from..valid]).unwrap());
+                match e.error_len() {
+                    Some(n) => {
+                        out.push('\u{fffd}');
+                        from = valid + n;
+                    }
+                    None if last => {
+                        out.push('\u{fffd}');
+                        return (out, body.len());
+                    }
+                    None => return (out, valid),
                 }
             }
         }
     }
-    serde_json::Value::Object(map).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1398,6 +1549,12 @@ impl OutputSplitter {
 
     pub fn scanner(&self) -> &DsmlScanner {
         &self.scanner
+    }
+
+    /// See [`DsmlScanner::stream_tool_calls`].
+    pub fn stream_tool_calls(mut self, on: bool) -> Self {
+        self.scanner = self.scanner.stream_tool_calls(on);
+        self
     }
 
     pub fn push(&mut self, token_id: i32, bytes: &[u8], reasoning: bool) -> Vec<SplitEvent> {
@@ -2315,6 +2472,179 @@ mod tests {
         assert_eq!(ev.len(), pre_finish, "finish() added events to a balanced turn");
         assert_eq!(all_calls(&ev).len(), 1);
         assert!(!sc.saw_malformed());
+    }
+
+    /// Split `text` at every `D` (one DSML token each) and every `|` (a
+    /// token boundary), run a streaming scanner over it, and return the
+    /// events and the scanner.
+    fn drive_stream(text: &[u8], end: Option<bool>) -> (Vec<DsmlEvent>, DsmlScanner) {
+        let mut sc = DsmlScanner::new(TOK_DSML_TEST).stream_tool_calls(true);
+        let mut ev = Vec::new();
+        let mut piece: Vec<u8> = Vec::new();
+        for &b in text {
+            if b == b'D' || b == b'|' {
+                if !piece.is_empty() {
+                    ev.extend(sc.push_token(1, &piece));
+                    piece.clear();
+                }
+                if b == b'D' {
+                    ev.extend(sc.push_token(TOK_DSML_TEST, DSML_B));
+                }
+            } else {
+                piece.push(b);
+            }
+        }
+        if !piece.is_empty() {
+            ev.extend(sc.push_token(1, &piece));
+        }
+        if let Some(length_cut) = end {
+            ev.extend(sc.finish(length_cut));
+        }
+        (ev, sc)
+    }
+
+    /// Per wire index: (name, streamed arguments text), from the start and
+    /// argument events alone.
+    fn streamed_calls(ev: &[DsmlEvent]) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for e in ev {
+            match e {
+                DsmlEvent::ToolCallStart { index, name, .. } => {
+                    assert_eq!(*index as usize, out.len(), "starts are dense and in order");
+                    out.push((name.clone(), String::new()));
+                }
+                DsmlEvent::ToolCallArgs { index, fragment } => out[*index as usize].1.push_str(fragment),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The closing events of the same stream: (index, id, name, arguments).
+    fn closed_calls(ev: &[DsmlEvent]) -> Vec<(u32, String, String, String)> {
+        ev.iter()
+            .filter_map(|e| match e {
+                DsmlEvent::ToolCall { index, id, name, arguments } => Some((*index, id.clone(), name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const TWO_CALLS: &str = "hi\n\n<D calls>\n<D invoke name=\"write\">\n<D parameter name=\"path\" string=\"true\">/tmp/a \"b\".txt</D parameter>\n<D parameter name=\"body\" string=\"true\">li|ne 1\n\tx < y </ z \\ \u{1}|</D parameter>\n<D parameter name=\"n\" string=\"false\">[1, 2,| {\"a\": null}]</D parameter>\n<D parameter name=\"bad\" string=\"false\">ten</D parameter>\n</D invoke>\n<D invoke name=\"noargs\">\n</D invoke>\n</D calls>";
+
+    #[test]
+    fn streamed_arguments_concatenate_to_the_closing_call() {
+        let (ev, sc) = drive_stream(TWO_CALLS.as_bytes(), Some(false));
+        assert!(!sc.saw_malformed());
+        let streamed = streamed_calls(&ev);
+        let closed = closed_calls(&ev);
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(closed.len(), 2);
+        for (i, (index, _, name, arguments)) in closed.iter().enumerate() {
+            assert_eq!(*index as usize, i);
+            assert_eq!(&streamed[i].0, name);
+            assert_eq!(&streamed[i].1, arguments, "call {i}");
+        }
+        assert_eq!(closed[1].3, "{}");
+        let v: serde_json::Value = serde_json::from_str(&closed[0].3).unwrap();
+        assert_eq!(v["body"], "line 1\n\tx < y </ z \\ \u{1}");
+        assert_eq!(v["n"], serde_json::json!([1, 2, {"a": null}]));
+        assert_eq!(v["bad"], "ten");
+        // The start carries the id of the closing call.
+        let ids: Vec<&String> = ev.iter().filter_map(|e| if let DsmlEvent::ToolCallStart { id, .. } = e { Some(id) } else { None }).collect();
+        assert_eq!(ids, closed.iter().map(|c| &c.1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn streaming_does_not_change_the_closing_calls_or_text() {
+        let strip: Vec<u8> = TWO_CALLS.bytes().collect();
+        let (on, _) = drive_stream(&strip, Some(false));
+        // The same tokens through a scanner that does not stream.
+        let mut sc = DsmlScanner::new(TOK_DSML_TEST);
+        let mut off = Vec::new();
+        for piece in TWO_CALLS.split_inclusive(|c| c == 'D' || c == '|') {
+            let (body, mark) = match piece.chars().last() {
+                Some(m @ ('D' | '|')) => (&piece[..piece.len() - 1], Some(m)),
+                _ => (piece, None),
+            };
+            if !body.is_empty() {
+                off.extend(sc.push_token(1, body.as_bytes()));
+            }
+            if mark == Some('D') {
+                off.extend(sc.push_token(TOK_DSML_TEST, DSML_B));
+            }
+        }
+        off.extend(sc.finish(false));
+        assert!(off.iter().all(|e| !matches!(e, DsmlEvent::ToolCallStart { .. } | DsmlEvent::ToolCallArgs { .. })));
+        let strip_ids = |v: Vec<(u32, String, String, String)>| v.into_iter().map(|(i, _, n, a)| (i, n, a)).collect::<Vec<_>>();
+        assert_eq!(strip_ids(closed_calls(&on)), strip_ids(closed_calls(&off)));
+        assert_eq!(all_text(&on), all_text(&off));
+    }
+
+    #[test]
+    fn a_string_argument_streams_token_by_token() {
+        // The name is out before any argument byte, and the body follows its
+        // tokens: nothing waits for the closing tag but a held `<`.
+        let (ev, _) = drive_stream(b"<D calls>\n<D invoke name=\"sh\">\n<D parameter name=\"cmd\" string=\"true\">ec|ho <|b>", None);
+        let got: Vec<String> = ev
+            .iter()
+            .map(|e| match e {
+                DsmlEvent::ToolCallStart { name, index, .. } => format!("start {index} {name}"),
+                DsmlEvent::ToolCallArgs { fragment, .. } => fragment.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(got, ["start 0 sh", "{\"cmd\":\"", "ec", "ho ", "<b>"]);
+    }
+
+    #[test]
+    fn a_split_utf8_sequence_is_held_and_bad_bytes_match_the_lossy_whole() {
+        let mut text = b"<D calls>\n<D invoke name=\"sh\">\n<D parameter name=\"c\" string=\"true\">a\xe2\x82|\xac b\xff|c \xf0\x9f|</D parameter>\n</D invoke>\n</D calls>".to_vec();
+        let (ev, _) = drive_stream(&text, Some(false));
+        let streamed = streamed_calls(&ev);
+        let closed = closed_calls(&ev);
+        assert_eq!(streamed[0].1, closed[0].3);
+        let v: serde_json::Value = serde_json::from_str(&closed[0].3).unwrap();
+        assert_eq!(v["c"], "a\u{20ac} b\u{fffd}c \u{fffd}");
+        // No fragment ever carried half a character.
+        text.clear();
+        for e in &ev {
+            if let DsmlEvent::ToolCallArgs { fragment, .. } = e {
+                assert!(!fragment.contains('\u{fffd}') || fragment.contains("b\u{fffd}") || fragment.starts_with('\u{fffd}'), "{fragment:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn eos_mid_argument_closes_the_streamed_json() {
+        let (ev, sc) = drive_stream(b"<D calls>\n<D invoke name=\"sh\">\n<D parameter name=\"cmd\" string=\"true\">ls -l", Some(false));
+        assert!(!sc.saw_malformed());
+        let (streamed, closed) = (streamed_calls(&ev), closed_calls(&ev));
+        assert_eq!(streamed[0].1, "{\"cmd\":\"ls -l\"}");
+        assert_eq!(streamed[0].1, closed[0].3);
+    }
+
+    #[test]
+    fn a_length_cut_leaves_the_streamed_call_unfinished() {
+        // The call is not completed (no closing event, finish = length); the
+        // client has the name and the arguments so far, as with any
+        // truncated stream.
+        let (ev, sc) = drive_stream(b"<D calls>\n<D invoke name=\"sh\">\n<D parameter name=\"cmd\" string=\"true\">rm -rf /tm", Some(true));
+        assert!(sc.cut_by_length());
+        assert!(closed_calls(&ev).is_empty());
+        let streamed = streamed_calls(&ev);
+        assert_eq!(streamed[0].0, "sh");
+        assert!(streamed[0].1.starts_with("{\"cmd\":\"rm -rf /tm"));
+        assert!(serde_json::from_str::<serde_json::Value>(&streamed[0].1).is_err(), "not valid JSON: the call was cut");
+    }
+
+    #[test]
+    fn an_empty_name_is_not_started_and_keeps_the_indices_dense() {
+        let (ev, _) = drive_stream(b"<D calls>\n<D invoke name=\"\">\n<D parameter name=\"a\" string=\"true\">x</D parameter>\n</D invoke>\n<D invoke name=\"b\">\n</D invoke>\n</D calls>", Some(false));
+        let closed = closed_calls(&ev);
+        assert_eq!(closed.iter().map(|c| (c.0, c.2.as_str())).collect::<Vec<_>>(), [(0, ""), (1, "b")]);
+        let starts: Vec<u32> = ev.iter().filter_map(|e| if let DsmlEvent::ToolCallStart { index, .. } = e { Some(*index) } else { None }).collect();
+        assert_eq!(starts, [1]);
     }
 
     fn contains_subseq(haystack: &[u8], needle: &[u8]) -> bool {

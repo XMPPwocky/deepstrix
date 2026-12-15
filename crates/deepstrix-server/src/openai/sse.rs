@@ -7,8 +7,6 @@
 
 use serde::Serialize;
 
-use crate::openai::types::ToolCall;
-
 #[derive(Debug, Default, Serialize)]
 pub struct ChunkDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,34 +88,28 @@ pub fn encode_done() -> &'static str {
     "data: [DONE]\n\n"
 }
 
-/// Build a "tool call start" delta: emits id, name, type, empty arguments.
-pub fn tool_call_start_delta(tc: &ToolCall, index: u32) -> ChunkDelta {
+/// A call's first delta: id, type, name and empty arguments.
+pub fn tool_call_start_delta(index: u32, id: String, name: String) -> ChunkDelta {
     ChunkDelta {
         tool_calls: vec![ToolCallDelta {
             index,
-            id: Some(tc.id.clone()),
+            id: Some(id),
             kind: Some("function"),
-            function: Some(ToolCallFunctionDelta {
-                name: Some(tc.function.name.clone()),
-                arguments: Some(String::new()),
-            }),
+            function: Some(ToolCallFunctionDelta { name: Some(name), arguments: Some(String::new()) }),
         }],
         ..Default::default()
     }
 }
 
-/// Build a "tool call arguments" delta: emits the full JSON arguments in
-/// one delta (Phase 2 buffers the entire call; later phases can stream).
-pub fn tool_call_args_delta(tc: &ToolCall, index: u32) -> ChunkDelta {
+/// The next piece of a call's arguments JSON text (all of it when the call
+/// is not streamed).
+pub fn tool_call_args_delta(index: u32, arguments: String) -> ChunkDelta {
     ChunkDelta {
         tool_calls: vec![ToolCallDelta {
             index,
             id: None,
             kind: None,
-            function: Some(ToolCallFunctionDelta {
-                name: None,
-                arguments: Some(tc.function.arguments.clone()),
-            }),
+            function: Some(ToolCallFunctionDelta { name: None, arguments: Some(arguments) }),
         }],
         ..Default::default()
     }

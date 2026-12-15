@@ -177,6 +177,11 @@ pub struct EmbedCtx {
     /// Bytes of each pinned host buffer: a layer's aligned span or a loan
     /// image chunk, whichever is larger.
     host_bytes: usize,
+    /// The two pinned host buffers of the last phase, kept for the next one
+    /// (`V41_EMBED_KEEP_HOST`). Allocating them per phase cost 0.57 s mean,
+    /// 3 s p99 (12-09..12-14): ~102 huge-page faults, each running direct
+    /// compaction / reclaim on box 1's fragmented memory.
+    host_keep: Option<[PinnedBuffer<u8>; 2]>,
     model: Qwen3EmbedModel,
     arch: String,
     loan: Loan,
@@ -327,7 +332,7 @@ impl EmbedCtx {
         });
         Ok((
             EmbedCtx {
-                info: info.clone(), file, direct, readers, host_bytes, model, arch, loan, sizing, queue,
+                info: info.clone(), file, direct, readers, host_bytes, host_keep: None, model, arch, loan, sizing, queue,
                 active: VecDeque::new(), rr: 0, last_end: None, last_dur: Duration::ZERO,
             },
             info,
@@ -453,9 +458,17 @@ impl EmbedCtx {
         // pressure) touches nothing on the device, so it fails the batch's
         // requests, not the hub.
         let tp = Instant::now();
-        let mut host = match PinnedBuffer::<u8>::new(self.host_bytes)
-            .and_then(|a| Ok([a, PinnedBuffer::<u8>::new(self.host_bytes)?]))
-        {
+        // A kept pair is zeroed, so a phase starts from the same bytes as
+        // with fresh buffers (`PinnedBuffer::new` zeroes).
+        let kept = self.host_keep.take().map(|mut h| {
+            for b in h.iter_mut() {
+                assert_eq!(b.as_slice().len(), self.host_bytes, "kept embed host buffer changed size");
+                b.as_mut_slice().fill(0);
+            }
+            h
+        });
+        let fresh = || PinnedBuffer::<u8>::new(self.host_bytes).and_then(|a| Ok([a, PinnedBuffer::<u8>::new(self.host_bytes)?]));
+        let mut host = match kept.map_or_else(fresh, Ok) {
             Ok(h) => h,
             Err(e) => {
                 let msg = format!("embedding failed: pinned host buffers: {e:#}");
@@ -495,7 +508,11 @@ impl EmbedCtx {
                 unreachable!();
             }
         }
-        drop(host);
+        if knobs::EMBED_KEEP_HOST.on() {
+            self.host_keep = Some(host);
+        } else {
+            drop(host);
+        }
         // The engine's cached current device is stale after the phase (both
         // the serial and the multistream loop).
         engine.invalidate_device_cache();
