@@ -553,6 +553,41 @@ fn tools_segs(tools: &[ToolDefinition], out: &mut Vec<Seg>) {
     out.push(Seg::Ours(TOOLS_TAIL.to_string()));
 }
 
+/// The eight grounding markers. DeepSeek-V4.1-Flash-1214's reference
+/// (`encoding.py` `_assistant_content` + `tokenize_prompt`) keeps them as
+/// control tokens in text the ASSISTANT wrote and the client passes back
+/// (content, reasoning, tool-call argument keys and values) -- the model
+/// generated those ids -- and nowhere else: in user text and tool results the
+/// same spellings are ordinary text, like every other special.
+pub const GROUNDING_TEXT: [&str; 8] = [
+    "<\u{ff5c}/polygon\u{ff5c}>",
+    "<\u{ff5c}polygon\u{ff5c}>",
+    "<\u{ff5c}/point\u{ff5c}>",
+    "<\u{ff5c}point\u{ff5c}>",
+    "<\u{ff5c}/box\u{ff5c}>",
+    "<\u{ff5c}box\u{ff5c}>",
+    "<\u{ff5c}/ref\u{ff5c}>",
+    "<\u{ff5c}ref\u{ff5c}>",
+];
+
+/// Assistant-authored text: client text, except that each grounding marker is
+/// its own `Seg::Ours` (so it tokenizes to its control id). The text is
+/// unchanged.
+fn push_assistant_text(out: &mut Vec<Seg>, text: &str) {
+    let mut rest = text;
+    loop {
+        let hit = GROUNDING_TEXT.iter().filter_map(|m| rest.find(m).map(|at| (at, *m))).min_by_key(|(at, _)| *at);
+        let Some((at, m)) = hit else { break };
+        if at > 0 {
+            out.push(Seg::Client(rest[..at].to_string()));
+        }
+        out.push(Seg::Ours(m.to_string()));
+        rest = &rest[at + m.len()..];
+    }
+    // Always one trailing client segment (possibly empty), as before.
+    out.push(Seg::Client(rest.to_string()));
+}
+
 /// `render_tool_arguments`: the arguments as a JSON object (anything else
 /// becomes `{"arguments": <raw string>}`); string values raw with
 /// `string="true"`, the rest as JSON with `string="false"`.
@@ -574,9 +609,9 @@ fn push_tool_call(out: &mut Vec<Seg>, tc: &ToolCall) {
             other => (false, to_json_recipe(other)),
         };
         out.push(Seg::Ours(format!("<{DSML} parameter name=\"")));
-        out.push(Seg::Client(k.clone()));
+        push_assistant_text(out, k);
         out.push(Seg::Ours(format!("\" string=\"{}\">", if is_str { "true" } else { "false" })));
-        out.push(Seg::Client(body));
+        push_assistant_text(out, &body);
         out.push(Seg::Ours(format!("</{DSML} parameter>")));
     }
     out.push(Seg::Ours(format!("\n</{DSML} invoke>")));
@@ -623,12 +658,12 @@ fn render_message(out: &mut Vec<Seg>, images: &mut Vec<usize>, messages: &[Im], 
             out.push(Seg::Ours(ASSISTANT_TEXT.to_string()));
             if conv.thinking && index > 0 {
                 out.push(Seg::Ours(THINK_BEGIN_TEXT.to_string()));
-                out.push(Seg::Client(reasoning.clone().unwrap_or_default()));
+                push_assistant_text(out, reasoning.as_deref().unwrap_or_default());
                 out.push(Seg::Ours(THINK_END_TEXT.to_string()));
             } else {
                 out.push(Seg::Ours(THINK_END_TEXT.to_string()));
             }
-            out.push(Seg::Client(content.clone()));
+            push_assistant_text(out, content);
             if !tool_calls.is_empty() {
                 out.push(Seg::Ours(format!("\n\n<{DSML} calls>\n")));
                 for (i, tc) in tool_calls.iter().enumerate() {

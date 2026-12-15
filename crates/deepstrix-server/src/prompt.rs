@@ -230,6 +230,13 @@ fn special_literals(vocab: &BpeVocab, image_placeholder: Option<i32>) -> Vec<(&'
     if let Some(id) = vocab.dsml_id {
         v.push((DSML_MARKER, id));
     }
+    // V4.1-1214: the grounding markers (only `prompt_v41` puts them in
+    // `Seg::Ours`, and only for assistant-authored text).
+    for name in crate::prompt_v41::GROUNDING_TEXT {
+        if let Some(id) = vocab.lookup_token_id(name) {
+            v.push((name, id));
+        }
+    }
     if let Some(id) = image_placeholder {
         v.push((v4flash_vision::IMAGE_PLACEHOLDER, id));
     }
