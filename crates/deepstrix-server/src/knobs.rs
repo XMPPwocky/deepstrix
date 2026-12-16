@@ -203,6 +203,12 @@ v4flash_kernels::knobs! {
     /// `V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB` (default 128; LIVE): a snapshot whose captured image is larger (a long prompt)
     /// is saved synchronously, as before.
     pub static SNAPSHOT_ASYNC_MAX_IMAGE_MB = Knob::int("V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB", 128, 0, 1 << 20).live();
+    /// `V41_SNAPSHOT_KEEP_CHAIN` (default 2; `0` = off, plain LRU as before; LIVE, read at each snapshot insert): how
+    /// many snapshots of one conversation's chain (a snapshot and the one its prefill restored, and so on back) stay
+    /// out of the superseded set. Older links, and a finished job's mid-prefill checkpoints, are evicted FIRST when the
+    /// store is over its cap, ahead of the global LRU; nothing is deleted while the store is under its cap. 2 keeps
+    /// the tip and the turn before it (an edited or regenerated last message restores from that one).
+    pub static SNAPSHOT_KEEP_CHAIN = Knob::int("V41_SNAPSHOT_KEEP_CHAIN", 2, 0, 1 << 20).live();
 
     // ---- embed phase (docs/v41/EMBED_PHASE_DESIGN.md; static unless marked)
     /// `V41_EMBED_PHASE_TOKENS` (default 16384): max tokens in one embed
@@ -301,7 +307,7 @@ mod tests {
             "V41_EMBED_FAULT_LAYER", "V41_EMBED_KEEP_HOST", "V41_EMBED_MAX_SHARE", "V41_EMBED_VERIFY", "V41_ENGRAM_HEDGE_MS", "V41_EVTRACE_DEV", "V41_EXPERT_HEDGE_MS", "V41_LM_ENGRAM_ASYNC", "V41_LM_LAYER_OUTER", "V41_LM_PREFETCH", "V41_LM_PREFETCH_AHEAD", "V41_LM_PREFETCH_LAST_ONLY", "V41_LM_PREFETCH_PER_REQ", "V41_LM_PREFILL", "V41_LM_QUANTUM_LAYERS", "V41_LM_SEED_ASYNC", "V41_LM_STAGE_KEEP", "V41_LONG_PREFILL_TOKENS",
             "V41_MOE_WMMA_F16", "V41_MS_BURST_SCALE", "V41_MS_CTX_CHECK", "V41_MS_DECODE_BURST_MIN_MS", "V41_MS_DECODE_BURST_MS", "V41_MS_DSPARK_STREAMS", "V41_MS_ENGRAM_THREADS", "V41_MS_GRAPHS", "V41_MS_GRAPH_KEYS", "V41_MS_HEAD_CANDS", "V41_MS_LANES_LEARNED",
             "V41_MS_PIPELINE_MIN_ROWS", "V41_MS_PREEMPT", "V41_MS_PREEMPT_FRESH_MS", "V41_MS_PREEMPT_GAP_MS", "V41_MS_PREEMPT_MAX_MS", "V41_MS_PREFILL_BURST_MIN_MS", "V41_MS_PREFILL_BURST_MS", "V41_MS_PROFILE", "V41_MS_PROFILE_SAMPLE", "V41_MS_SPEC_LANES", "V41_MS_TAINT_PROBE", "V41_MTP_DEVICE_MARKOV", "V41_MTP_MHC_FAST", "V41_MTP_ROUTER_BATCHED", "V41_PERFETTO_KERNELS", "V41_PERFETTO_STEPS", "V41_PREFILL_B1_FILLER", "V41_PREFILL_COLD_ASYNC", "V41_PREFILL_COLD_ASYNC_RANGE", "V41_PREFILL_COLD_B1", "V41_PREFILL_COLD_B1_FRAC", "V41_PREFILL_COLD_B1_MAX", "V41_PREFILL_COLD_FORCE_LATE", "V41_PREFILL_COLD_LATE_MAX_LAYER", "V41_PREFILL_COLD_LATE_SKIP", "V41_PREFILL_PIN_INFLIGHT", "V41_PREFILL_SPLIT", "V41_PREFILL_SPLIT_PRIOR",
-            "V41_REMOTE_PARTIAL_ASYNC", "V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB", "V41_SNAPSHOT_ASYNC_MAX_MB", "V41_SNAPSHOT_SAVE_ASYNC", "V41_SUB_ADMIT_FRAC", "V41_SUB_ADMIT_SECOND", "V41_SUB_ADMIT_WEIGHT", "V41_SUB_DEFER_ACCEPTED", "V41_SUB_LAMBDA", "V41_SUB_PROTECT", "V41_TOOL_CALL_STREAM",
+            "V41_REMOTE_PARTIAL_ASYNC", "V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB", "V41_SNAPSHOT_ASYNC_MAX_MB", "V41_SNAPSHOT_KEEP_CHAIN", "V41_SNAPSHOT_SAVE_ASYNC", "V41_SUB_ADMIT_FRAC", "V41_SUB_ADMIT_SECOND", "V41_SUB_ADMIT_WEIGHT", "V41_SUB_DEFER_ACCEPTED", "V41_SUB_LAMBDA", "V41_SUB_PROTECT", "V41_TOOL_CALL_STREAM",
         ]);
         // The parses these knobs had before.
         let p = |k: &Knob, s: &str| k.kind.parse(s);

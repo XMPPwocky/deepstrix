@@ -340,6 +340,13 @@ pub struct IndexEntry {
     pub dir: PathBuf,
     /// Lineage key (letta `session_id`); `None` = singleton lineage.
     pub session_id: Option<String>,
+    /// The snapshot the prefill that produced this one RESTORED (a strict token prefix of it), if any: the previous
+    /// link of its conversation's chain. In memory only (a restart forgets the chains; they rebuild from the restores
+    /// after it). Drives the superseded-first eviction order (`SnapshotIndex::insert`).
+    pub parent: Option<[u8; 32]>,
+    /// Snapshots this one makes redundant outright: the mid-prefill checkpoints of the job that produced it (each a
+    /// strict prefix of it, with emptied decoder rings). `insert` marks them superseded and drops the list.
+    pub dominated: Vec<[u8; 32]>,
 }
 
 pub struct SnapshotIndex {
@@ -352,6 +359,14 @@ pub struct SnapshotIndex {
     by_hash: HashMap<[u8; 32], IndexEntry>,
     /// (last_used_unix, hash) sorted by time for LRU eviction.
     by_last_used: BTreeMap<(u64, [u8; 32]), ()>,
+    /// Snapshots a NEWER snapshot of the same conversation has replaced: `keep_chain` or more links behind a chain's
+    /// tip (`IndexEntry::parent`), or a finished job's checkpoints (`IndexEntry::dominated`). Nothing is deleted for
+    /// being here: these are the FIRST victims when the store is over its cap (oldest first), ahead of the global LRU.
+    /// Without this the LRU keeps every turn of an active conversation (each one re-saves its whole prefix) and
+    /// evicts the only snapshot of a conversation that has been idle longer. A restore un-marks its snapshot.
+    superseded: std::collections::HashSet<[u8; 32]>,
+    /// `Some(n)`: the chain length kept out of `superseded` (tests); `None`: the live knob `V41_SNAPSHOT_KEEP_CHAIN`.
+    pub keep_chain: Option<usize>,
     /// session_id → hashes of that lineage's snapshots (unordered;
     /// recency comes from `by_hash[h].last_used_unix`). Drives the
     /// per-lineage retention cap (R1).
@@ -386,6 +401,8 @@ impl SnapshotIndex {
             fingerprint,
             by_hash: HashMap::new(),
             by_last_used: BTreeMap::new(),
+            superseded: std::collections::HashSet::new(),
+            keep_chain: None,
             by_session: HashMap::new(),
             max_per_lineage,
             total_bytes: 0,
@@ -511,6 +528,8 @@ impl SnapshotIndex {
                 disk_bytes: meta.disk_bytes,
                 dir: path,
                 session_id: meta.session_id.clone(),
+                parent: None,
+                dominated: Vec::new(),
             };
             idx.total_bytes += e.disk_bytes;
             idx.by_last_used.insert((e.last_used_unix, e.hash), ());
@@ -539,6 +558,8 @@ impl SnapshotIndex {
         let old_key = (entry.last_used_unix, entry.hash);
         let now = unix_now();
         entry.last_used_unix = now;
+        // Restored again (a branch, an edited last message): no longer redundant.
+        self.superseded.remove(hash);
         self.by_last_used.remove(&old_key);
         self.by_last_used.insert((now, *hash), ());
         // Update meta.json's last_used_unix on disk too.
@@ -583,6 +604,7 @@ impl SnapshotIndex {
             return;
         };
         self.by_last_used.remove(&(entry.last_used_unix, *hash));
+        self.superseded.remove(hash);
         if let Some(sid) = &entry.session_id {
             if let Some(v) = self.by_session.get_mut(sid) {
                 v.retain(|h| h != hash);
@@ -617,6 +639,9 @@ impl SnapshotIndex {
                 hash = %hex::encode(entry.hash),
                 bytes = entry.disk_bytes,
                 reason,
+                tokens = entry.token_count,
+                idle_s = unix_now().saturating_sub(entry.last_used_unix),
+                superseded_left = self.superseded.len(),
                 "evicted snapshot"
             );
         }
@@ -646,11 +671,16 @@ impl SnapshotIndex {
         }
     }
 
-    /// R4: global backstop. Pop globally-LRU entries until
-    /// total_bytes <= cap_bytes (evicts whole least-recently-used
-    /// lineages first, since their snapshots carry the oldest timestamps).
+    /// R4: the global cap. While `total_bytes > cap_bytes`: evict the least recently used SUPERSEDED snapshot (one a
+    /// newer snapshot of the same conversation replaced), and only when none is left the globally least recently used
+    /// one.
     pub fn evict_to_fit(&mut self) {
         while self.total_bytes > self.cap_bytes {
+            // A few hundred entries: the scan is cheaper than keeping a second ordered index in step.
+            if let Some(hash) = self.by_last_used.keys().map(|(_, h)| *h).find(|h| self.superseded.contains(h)) {
+                self.remove_entry(&hash, "superseded");
+                continue;
+            }
             let Some((ts, hash)) = self.by_last_used.iter().next().map(|(k, _)| *k) else {
                 break;
             };
@@ -663,10 +693,55 @@ impl SnapshotIndex {
         }
     }
 
-    pub fn insert(&mut self, entry: IndexEntry) {
+    /// Chain links kept ahead of the superseded-first eviction: `keep_chain`, else `V41_SNAPSHOT_KEEP_CHAIN` (0 = off).
+    fn keep_chain(&self) -> usize {
+        self.keep_chain.unwrap_or_else(|| crate::knobs::SNAPSHOT_KEEP_CHAIN.usize())
+    }
+
+    /// How many snapshots are marked superseded (first victims of the cap).
+    pub fn superseded_len(&self) -> usize {
+        self.superseded.len()
+    }
+
+    /// Is `hash` marked superseded?
+    pub fn is_superseded(&self, hash: &[u8; 32]) -> bool {
+        self.superseded.contains(hash)
+    }
+
+    /// Mark what the just-inserted `hash` replaces: its `dominated` list, and every snapshot `keep` or more links up
+    /// its parent chain (with the default 2: the tip and the snapshot it restored stay; the one before that is marked).
+    fn mark_superseded_by(&mut self, hash: [u8; 32], dominated: Vec<[u8; 32]>, keep: usize) {
+        if keep == 0 {
+            return;
+        }
+        for d in dominated {
+            if d != hash && self.by_hash.contains_key(&d) {
+                self.superseded.insert(d);
+            }
+        }
+        // A parent is a strict token prefix of its child, so a chain normally cannot loop. But the key is a hash of the
+        // decoded BYTES: two tokenizations of one byte string share an entry, and a re-save under the other one can in
+        // principle close a loop. The walk therefore stops at the tip and after one visit per entry.
+        let (mut cur, mut depth) = (hash, 0usize);
+        while let Some(e) = self.by_hash.get(&cur) {
+            let Some(p) = e.parent else { break };
+            if p == hash || depth >= self.by_hash.len() || !self.by_hash.contains_key(&p) {
+                break;
+            }
+            depth += 1;
+            if depth >= keep {
+                self.superseded.insert(p);
+            }
+            cur = p;
+        }
+    }
+
+    pub fn insert(&mut self, mut entry: IndexEntry) {
         // De-dup: re-saving the same hash replaces the prior record so we
         // never double-count bytes or duplicate lineage membership.
         if let Some(old) = self.by_hash.remove(&entry.hash) {
+            // Prefilled again: in use, whatever replaced it before.
+            self.superseded.remove(&old.hash);
             self.by_last_used.remove(&(old.last_used_unix, old.hash));
             if let Some(sid) = &old.session_id {
                 if let Some(v) = self.by_session.get_mut(sid) {
@@ -685,7 +760,9 @@ impl SnapshotIndex {
                 .or_default()
                 .push(entry.hash);
         }
+        let (hash, dominated) = (entry.hash, std::mem::take(&mut entry.dominated));
         self.by_hash.insert(entry.hash, entry);
+        self.mark_superseded_by(hash, dominated, self.keep_chain());
         // R1: per-lineage cap, then R4: global cap backstop.
         if let Some(sid) = &session_id {
             self.evict_lineage_overflow(sid);
@@ -1177,6 +1254,8 @@ pub fn save(
         disk_bytes,
         dir,
         session_id: session_id.map(|s| s.to_string()),
+        parent: None,
+        dominated: Vec::new(),
     })
 }
 
@@ -1597,6 +1676,9 @@ pub struct SaveRequest {
     pub tokens: Vec<i32>,
     pub image_spans: Vec<ImageSpan>,
     pub session_id: Option<String>,
+    /// `IndexEntry::parent` / `IndexEntry::dominated` of the snapshot being saved.
+    pub parent: Option<[u8; 32]>,
+    pub dominated: Vec<[u8; 32]>,
     /// The engine-side `capture` time (device reads), for the saved line.
     pub capture_ms: u64,
 }
@@ -1823,7 +1905,7 @@ impl AsyncSaver {
 /// The writer thread's work for one save: key, private directory, files (meta.json last). Not committed.
 /// `times` = (hash ms, write ms).
 fn write_job(root: &Path, fingerprint: &ModelFingerprint, key: &SnapshotKeyFn, seq: u64, req: SaveRequest, times: &mut (u64, u64)) -> eyre::Result<Written> {
-    let SaveRequest { image, tokens, image_spans, session_id, .. } = req;
+    let SaveRequest { image, tokens, image_spans, session_id, parent, dominated, .. } = req;
     let t = std::time::Instant::now();
     let hash = key(&tokens, &image_spans);
     times.0 = t.elapsed().as_millis() as u64;
@@ -1843,7 +1925,7 @@ fn write_job(root: &Path, fingerprint: &ModelFingerprint, key: &SnapshotKeyFn, s
         Ok((disk_bytes, now)) => Ok(Written {
             tmp,
             old,
-            entry: IndexEntry { hash, token_count: tokens.len() as u32, last_used_unix: now, disk_bytes, dir, session_id },
+            entry: IndexEntry { hash, token_count: tokens.len() as u32, last_used_unix: now, disk_bytes, dir, session_id, parent, dominated },
         }),
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
@@ -2307,6 +2389,8 @@ mod retention_tests {
             disk_bytes: bytes,
             dir,
             session_id: session.map(|s| s.to_string()),
+            parent: None,
+            dominated: Vec::new(),
         }
     }
 
@@ -2325,6 +2409,120 @@ mod retention_tests {
         assert!(idx.by_hash.get(&h(1)).is_none());
         assert!(!root.join(hex::encode(h(0))).exists());
         assert!(idx.by_hash.contains_key(&h(4)), "tip retained");
+    }
+
+    /// One turn of a conversation: `tag`'s snapshot, `tokens` long, restored from `parent`.
+    fn turn(root: &Path, tag: u8, last_used: u64, tokens: u32, parent: Option<u8>) -> IndexEntry {
+        let mut e = mk(root, tag, last_used, 100, None);
+        e.token_count = tokens;
+        e.parent = parent.map(h);
+        e
+    }
+
+    #[test]
+    fn superseded_turns_are_evicted_before_an_idle_conversations_only_snapshot() {
+        let root = unique_root();
+        let mut idx = SnapshotIndex::new(root.clone(), fp(), 400);
+        idx.keep_chain = Some(2);
+        // X: an idle conversation's only snapshot, the least recently used entry of the store.
+        idx.insert(turn(&root, 9, 1, 50, None));
+        // An active conversation: every turn restores the one before it and saves its whole prefix again.
+        idx.insert(turn(&root, 1, 2, 10, None));
+        idx.insert(turn(&root, 2, 3, 20, Some(1)));
+        assert_eq!(idx.superseded_len(), 0, "a tip and the snapshot it restored are both kept");
+        idx.insert(turn(&root, 3, 4, 30, Some(2)));
+        assert!(idx.is_superseded(&h(1)) && !idx.is_superseded(&h(2)));
+        assert_eq!(idx.len(), 4, "under the cap nothing is deleted for being superseded");
+        idx.insert(turn(&root, 4, 5, 40, Some(3)));
+        // 500 bytes against a 400 cap: turn 1 goes (the oldest superseded), not X (the oldest of all).
+        assert_eq!(idx.total_bytes(), 400);
+        assert!(idx.by_hash.contains_key(&h(9)), "the idle conversation keeps its snapshot");
+        assert!(!idx.by_hash.contains_key(&h(1)) && !root.join(hex::encode(h(1))).exists());
+        assert!(idx.is_superseded(&h(2)) && !idx.is_superseded(&h(3)) && !idx.is_superseded(&h(4)));
+        // Once no superseded snapshot is left the plain LRU order applies again.
+        idx.insert(turn(&root, 5, 6, 50, Some(4))); // turn 3 marked; turn 2 evicted
+        assert!(!idx.by_hash.contains_key(&h(2)) && idx.by_hash.contains_key(&h(9)));
+        idx.insert(turn(&root, 20, 7, 5, None)); // an unrelated snapshot: turn 3 evicted
+        assert!(!idx.by_hash.contains_key(&h(3)) && idx.by_hash.contains_key(&h(9)));
+        assert_eq!(idx.superseded_len(), 0);
+        idx.insert(turn(&root, 21, 8, 5, None));
+        assert!(!idx.by_hash.contains_key(&h(9)), "nothing superseded left: the least recently used snapshot goes");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_chain_zero_is_the_plain_lru() {
+        let root = unique_root();
+        let mut idx = SnapshotIndex::new(root.clone(), fp(), 400);
+        idx.keep_chain = Some(0);
+        idx.insert(turn(&root, 9, 1, 50, None));
+        for (tag, parent) in [(1u8, None), (2, Some(1u8)), (3, Some(2)), (4, Some(3))] {
+            idx.insert(turn(&root, tag, tag as u64 + 1, tag as u32 * 10, parent));
+        }
+        assert_eq!(idx.superseded_len(), 0);
+        assert!(!idx.by_hash.contains_key(&h(9)) && idx.by_hash.contains_key(&h(1)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restore_or_a_resave_unmarks_a_superseded_snapshot() {
+        let root = unique_root();
+        let mut idx = SnapshotIndex::new(root.clone(), fp(), 1 << 40);
+        idx.keep_chain = Some(1);
+        idx.insert(turn(&root, 1, 1, 10, None));
+        idx.insert(turn(&root, 2, 2, 20, Some(1)));
+        idx.insert(turn(&root, 3, 3, 30, Some(2)));
+        assert!(idx.is_superseded(&h(1)) && idx.is_superseded(&h(2)) && !idx.is_superseded(&h(3)));
+        // A branch restores turn 1 again.
+        idx.touch(&h(1)).unwrap();
+        assert!(!idx.is_superseded(&h(1)) && idx.is_superseded(&h(2)));
+        // Its save marks turn 1 again (keep 1: only the tips stay).
+        idx.insert(turn(&root, 4, 4, 15, Some(1)));
+        assert!(idx.is_superseded(&h(1)) && !idx.is_superseded(&h(4)));
+        // Turn 2's prompt is prefilled and saved again.
+        idx.insert(turn(&root, 2, 5, 20, Some(1)));
+        assert!(!idx.is_superseded(&h(2)));
+        // An evicted link ends the walk: no panic, nothing marked through it.
+        idx.evict(&h(2), "test");
+        idx.insert(turn(&root, 5, 6, 40, Some(3)));
+        assert!(idx.is_superseded(&h(3)) && idx.is_superseded(&h(1)));
+        assert_eq!(idx.superseded_len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_jobs_checkpoints_are_superseded_by_its_next_save() {
+        let root = unique_root();
+        let mut idx = SnapshotIndex::new(root.clone(), fp(), 1 << 40);
+        idx.keep_chain = Some(2);
+        idx.insert(turn(&root, 1, 1, 10, None)); // the restored snapshot
+        idx.insert(turn(&root, 2, 2, 20, Some(1))); // checkpoint 1
+        let mut c2 = turn(&root, 3, 3, 30, Some(1)); // checkpoint 2
+        c2.dominated = vec![h(2)];
+        idx.insert(c2);
+        assert!(idx.is_superseded(&h(2)) && !idx.is_superseded(&h(3)) && !idx.is_superseded(&h(1)));
+        let mut done = turn(&root, 4, 4, 40, Some(1)); // the prompt's own snapshot
+        done.dominated = vec![h(3), h(4), h(77)]; // itself and an unknown hash are ignored
+        idx.insert(done);
+        assert!(idx.is_superseded(&h(2)) && idx.is_superseded(&h(3)));
+        assert!(!idx.is_superseded(&h(4)) && !idx.is_superseded(&h(1)), "checkpoints are not chain links: the restored snapshot is still one link back");
+        assert_eq!(idx.superseded_len(), 2);
+        assert!(idx.by_hash[&h(4)].dominated.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_looped_chain_ends_the_walk_and_never_marks_the_tip() {
+        let root = unique_root();
+        let mut idx = SnapshotIndex::new(root.clone(), fp(), 1 << 40);
+        idx.keep_chain = Some(1);
+        idx.insert(turn(&root, 1, 1, 10, Some(2)));
+        idx.insert(turn(&root, 2, 2, 10, Some(1)));
+        assert!(idx.is_superseded(&h(1)) && !idx.is_superseded(&h(2)));
+        idx.insert(turn(&root, 3, 3, 10, Some(3)));
+        assert!(!idx.is_superseded(&h(3)));
+        assert_eq!(idx.superseded_len(), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2748,7 +2946,7 @@ mod async_save_tests {
         }
     }
     fn req(tokens: Vec<i32>, img: SnapshotImage, sid: Option<&str>) -> SaveRequest {
-        SaveRequest { image: img, tokens, image_spans: Vec::new(), session_id: sid.map(|s| s.to_string()), capture_ms: 0 }
+        SaveRequest { image: img, tokens, image_spans: Vec::new(), session_id: sid.map(|s| s.to_string()), parent: None, dominated: Vec::new(), capture_ms: 0 }
     }
     fn save_dirs(root: &Path) -> Vec<String> {
         fs::read_dir(root)
@@ -2852,7 +3050,7 @@ mod async_save_tests {
         let old_dir = root.join(hex::encode(old_hash));
         fs::create_dir_all(&old_dir).unwrap();
         fs::write(old_dir.join("tokens.bin"), b"x").unwrap();
-        idx.by_hash.insert(old_hash, IndexEntry { hash: old_hash, token_count: 1, last_used_unix: 1, disk_bytes: 1_000_000, dir: old_dir.clone(), session_id: None });
+        idx.by_hash.insert(old_hash, IndexEntry { hash: old_hash, token_count: 1, last_used_unix: 1, disk_bytes: 1_000_000, dir: old_dir.clone(), session_id: None, parent: None, dominated: Vec::new() });
         idx.by_last_used.insert((1, old_hash), ());
         idx.total_bytes = 1_000_000;
         let mut saver = AsyncSaver::new(root.clone(), fp(), key());

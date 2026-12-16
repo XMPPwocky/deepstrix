@@ -167,6 +167,10 @@ struct Prefill {
     /// (chunks / windows, finish, replay) runs with this flag (`remote_set_long_job`), so a knob flip mid-job never
     /// splits one job between the two regimes.
     long_job: bool,
+    /// The snapshot this job restored its prefix from, if any: the `IndexEntry::parent` of the snapshots it saves.
+    snap_parent: Option<[u8; 32]>,
+    /// The mid-prefill checkpoints this job has saved (periodic, cancel): the `IndexEntry::dominated` of its next save.
+    snap_checkpoints: Vec<[u8; 32]>,
 }
 
 /// Whether a prefill job of `total` tokens is LONG under `V41_LONG_PREFILL_TOKENS = long_min`: strictly MORE tokens
@@ -1398,6 +1402,7 @@ impl Sched {
         }
         // Snapshot probe (session hint, then longest byte prefix), as the legacy path.
         let mut prefix: Vec<i32> = Vec::new();
+        let mut snap_parent: Option<[u8; 32]> = None;
         if std::env::var("DEEPSTRIX_SNAPSHOT_REUSE").as_deref() != Ok("0") {
             let hit_session = p.session_id.as_deref().and_then(|sid| state.snapshot_index.lookup_session(sid, tokens));
             let hit_walk = state.snapshot_index.find_longest_prefix(tokens, &p.req.image_spans, TOK_EOS, TOK_ASSISTANT, TOK_USER, state.vocab.as_ref(), &state.byte_decoder);
@@ -1441,6 +1446,7 @@ impl Sched {
                         if is_prefix && resumable {
                             let _ = state.snapshot_index.touch(&snap_hash);
                             prefix = r.tokens;
+                            snap_parent = Some(snap_hash);
                             tracing::info!(restored = prefix.len(), total = tokens.len(), ms = t0.elapsed().as_millis() as u64, "multistream: snapshot restored");
                             break;
                         }
@@ -1493,7 +1499,7 @@ impl Sched {
             Err(e) => return Err((p, kv, e)),
         };
         let long_job = long_job(job.total(), crate::knobs::LONG_PREFILL_TOKENS.get());
-        let mut pf = Prefill { p, slot, job, kv, prefix, compressed, started: t0, vl, prefilled_marker, engram_ahead: EngramAhead::default(), service: std::time::Duration::ZERO, long_job };
+        let mut pf = Prefill { p, slot, job, kv, prefix, compressed, started: t0, vl, prefilled_marker, engram_ahead: EngramAhead::default(), service: std::time::Duration::ZERO, long_job, snap_parent, snap_checkpoints: Vec::new() };
         if prefilled_marker.is_some() {
             pf.p.trailing_marker = None; // consumed (`admit_stream` reads `prefilled_marker`)
         }
@@ -1562,8 +1568,10 @@ impl Sched {
                 pf.job.clear_decoder_rings_for_checkpoint(&mut pf.kv);
                 match checkpoint_spans(&pf.p.req.image_spans, tokens_saved.len()).and_then(|spans_saved| snapshot::save(&pf.kv, &tokens_saved, &spans_saved, state.dgpu, state.igpu, &state.model_fingerprint,
                     state.snapshot_index.root(), state.vocab.as_ref(), &state.byte_decoder, None)) {
-                    Ok(entry) => {
+                    Ok(mut entry) => {
                         let hash = entry.hash;
+                        entry.parent = pf.snap_parent;
+                        entry.dominated = std::mem::take(&mut pf.snap_checkpoints);
                         state.snapshot_index.insert(entry);
                         if let Some(sid) = pf.p.session_id.clone() { state.snapshot_index.session_to_hash.insert(sid, hash); }
                         tracing::info!(tokens = tokens_saved.len(), done, total = pf.job.total(), ms = t.elapsed().as_millis() as u64, "multistream: prefill cancelled; partial snapshot saved");
@@ -1707,7 +1715,12 @@ impl Sched {
                     pf.job.clear_decoder_rings_for_checkpoint(&mut pf.kv);
                     match checkpoint_spans(&pf.p.req.image_spans, tokens_saved.len()).and_then(|spans_saved| snapshot::save(&pf.kv, &tokens_saved, &spans_saved, state.dgpu, state.igpu, &state.model_fingerprint,
                         state.snapshot_index.root(), state.vocab.as_ref(), &state.byte_decoder, None)) {
-                        Ok(entry) => {
+                        Ok(mut entry) => {
+                            // A later checkpoint replaces the job's earlier ones; the restored snapshot stays its parent.
+                            let hash = entry.hash;
+                            entry.parent = pf.snap_parent;
+                            entry.dominated = std::mem::take(&mut pf.snap_checkpoints);
+                            pf.snap_checkpoints.push(hash);
                             state.snapshot_index.insert(entry);
                             tracing::info!(tokens = tokens_saved.len(), done, total = pf.job.total(), ms = t.elapsed().as_millis() as u64, "multistream: prefill checkpoint saved");
                         }
@@ -1756,8 +1769,10 @@ impl Sched {
             let tokens_saved: Vec<i32> = pf.prefix.clone();
             match checkpoint_spans(&pf.p.req.image_spans, tokens_saved.len()).and_then(|spans_saved| snapshot::save(&pf.kv, &tokens_saved, &spans_saved, state.dgpu, state.igpu, &state.model_fingerprint,
                 state.snapshot_index.root(), state.vocab.as_ref(), &state.byte_decoder, pf.p.session_id.as_deref())) {
-                Ok(entry) => {
+                Ok(mut entry) => {
                     let hash = entry.hash;
+                    entry.parent = pf.snap_parent;
+                    entry.dominated = pf.snap_checkpoints.clone();
                     state.snapshot_index.insert(entry);
                     if let Some(sid) = pf.p.session_id.clone() { state.snapshot_index.session_to_hash.insert(sid, hash); }
                 }
@@ -1787,7 +1802,7 @@ impl Sched {
         let tokens: Vec<i32> = pf.prefix.clone();
         let req = match checkpoint_spans(&pf.p.req.image_spans, tokens.len()).and_then(|image_spans| {
             snapshot::capture(&pf.kv, state.dgpu, state.igpu)
-                .map(|image| snapshot::SaveRequest { image, tokens, image_spans, session_id: pf.p.session_id.clone(), capture_ms: t.elapsed().as_millis() as u64 })
+                .map(|image| snapshot::SaveRequest { image, tokens, image_spans, session_id: pf.p.session_id.clone(), parent: pf.snap_parent, dominated: pf.snap_checkpoints.clone(), capture_ms: t.elapsed().as_millis() as u64 })
         }) {
             Ok(r) => r,
             Err(e) => {
@@ -1861,7 +1876,7 @@ impl Sched {
         }
         if let Err(e) = self.arena.fill_reserved(slot, &pf.kv, pos, &state.engine.dgpu.compute) { return Err((Some(pf.kv), e)); }
         if let Err(e) = state.engine.dgpu.compute.synchronize() { return Err((Some(pf.kv), e)); }
-        let Prefill { p: pp, slot: _, job, kv: kv_done, prefix, compressed, started, vl: _, prefilled_marker, engram_ahead: _, service: _, long_job: _ } = pf;
+        let Prefill { p: pp, slot: _, job, kv: kv_done, prefix, compressed, started, vl: _, prefilled_marker, engram_ahead: _, service: _, long_job: _, snap_parent: _, snap_checkpoints: _ } = pf;
         self.spare_states.push(kv_done);
         let pf = PrefillDone { p: pp, job, prefix, compressed, started, prefilled_marker };
         self.admit_stream(state, pf, slot, logits).map_err(|e| (None, e))
