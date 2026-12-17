@@ -364,7 +364,17 @@ pub struct SnapshotIndex {
     /// being here: these are the FIRST victims when the store is over its cap (oldest first), ahead of the global LRU.
     /// Without this the LRU keeps every turn of an active conversation (each one re-saves its whole prefix) and
     /// evicts the only snapshot of a conversation that has been idle longer. A restore un-marks its snapshot.
+    ///
+    /// Two limits, both from the first hours in production (12-16), where a marked snapshot lived only seconds at the
+    /// cap while 5-hour-idle ones survived: (1) a marked snapshot is evicted ahead of the LRU only once it has been
+    /// idle for `superseded_grace_s` (a prompt that diverged from its conversation mid-way restored from the
+    /// checkpoints and older turns an hour later); (2) a snapshot restored twice or more (`restores`) is a BRANCH
+    /// POINT -- a session opener many conversations start from -- and is never marked.
     superseded: std::collections::HashSet<[u8; 32]>,
+    /// Restores of each snapshot since it was (re)saved or the process started (`touch`). In memory only.
+    restores: HashMap<[u8; 32], u32>,
+    /// `Some(s)`: tests; `None`: the live knob `V41_SNAPSHOT_SUPERSEDED_GRACE_S`.
+    pub superseded_grace_s: Option<u64>,
     /// `Some(n)`: the chain length kept out of `superseded` (tests); `None`: the live knob `V41_SNAPSHOT_KEEP_CHAIN`.
     pub keep_chain: Option<usize>,
     /// session_id → hashes of that lineage's snapshots (unordered;
@@ -402,6 +412,8 @@ impl SnapshotIndex {
             by_hash: HashMap::new(),
             by_last_used: BTreeMap::new(),
             superseded: std::collections::HashSet::new(),
+            restores: HashMap::new(),
+            superseded_grace_s: None,
             keep_chain: None,
             by_session: HashMap::new(),
             max_per_lineage,
@@ -560,6 +572,7 @@ impl SnapshotIndex {
         entry.last_used_unix = now;
         // Restored again (a branch, an edited last message): no longer redundant.
         self.superseded.remove(hash);
+        *self.restores.entry(*hash).or_insert(0) += 1;
         self.by_last_used.remove(&old_key);
         self.by_last_used.insert((now, *hash), ());
         // Update meta.json's last_used_unix on disk too.
@@ -605,6 +618,7 @@ impl SnapshotIndex {
         };
         self.by_last_used.remove(&(entry.last_used_unix, *hash));
         self.superseded.remove(hash);
+        self.restores.remove(hash);
         if let Some(sid) = &entry.session_id {
             if let Some(v) = self.by_session.get_mut(sid) {
                 v.retain(|h| h != hash);
@@ -672,12 +686,21 @@ impl SnapshotIndex {
     }
 
     /// R4: the global cap. While `total_bytes > cap_bytes`: evict the least recently used SUPERSEDED snapshot (one a
-    /// newer snapshot of the same conversation replaced), and only when none is left the globally least recently used
-    /// one.
+    /// newer snapshot of the same conversation replaced) that has been idle for the grace period, and only when none
+    /// is left the globally least recently used one. `V41_SNAPSHOT_KEEP_CHAIN=0` is the plain LRU at once (marks made
+    /// before it was set are ignored).
     pub fn evict_to_fit(&mut self) {
+        let grace = self.superseded_grace_s.unwrap_or_else(|| crate::knobs::SNAPSHOT_SUPERSEDED_GRACE_S.usize() as u64);
+        let superseded_first = self.keep_chain() > 0;
         while self.total_bytes > self.cap_bytes {
-            // A few hundred entries: the scan is cheaper than keeping a second ordered index in step.
-            if let Some(hash) = self.by_last_used.keys().map(|(_, h)| *h).find(|h| self.superseded.contains(h)) {
+            // A few hundred entries: the scan is cheaper than keeping a second ordered index in step. Oldest first, so
+            // the first marked key is the longest-idle one: if it is inside the grace period they all are.
+            let aged = unix_now().saturating_sub(grace);
+            let victim = superseded_first
+                .then(|| self.by_last_used.keys().find(|(_, h)| self.superseded.contains(h)).copied())
+                .flatten()
+                .filter(|(ts, _)| *ts <= aged);
+            if let Some((_, hash)) = victim {
                 self.remove_entry(&hash, "superseded");
                 continue;
             }
@@ -714,8 +737,10 @@ impl SnapshotIndex {
         if keep == 0 {
             return;
         }
+        // A snapshot restored twice is a branch point (see `superseded`): never marked, by either rule.
+        let branch = |r: &HashMap<[u8; 32], u32>, h: &[u8; 32]| r.get(h).copied().unwrap_or(0) >= 2;
         for d in dominated {
-            if d != hash && self.by_hash.contains_key(&d) {
+            if d != hash && self.by_hash.contains_key(&d) && !branch(&self.restores, &d) {
                 self.superseded.insert(d);
             }
         }
@@ -729,7 +754,7 @@ impl SnapshotIndex {
                 break;
             }
             depth += 1;
-            if depth >= keep {
+            if depth >= keep && !branch(&self.restores, &p) {
                 self.superseded.insert(p);
             }
             cur = p;
@@ -740,7 +765,7 @@ impl SnapshotIndex {
         // De-dup: re-saving the same hash replaces the prior record so we
         // never double-count bytes or duplicate lineage membership.
         if let Some(old) = self.by_hash.remove(&entry.hash) {
-            // Prefilled again: in use, whatever replaced it before.
+            // Prefilled again: in use, whatever replaced it before. (`restores` carries over: still a branch point.)
             self.superseded.remove(&old.hash);
             self.by_last_used.remove(&(old.last_used_unix, old.hash));
             if let Some(sid) = &old.session_id {
@@ -2476,7 +2501,7 @@ mod retention_tests {
         // A branch restores turn 1 again.
         idx.touch(&h(1)).unwrap();
         assert!(!idx.is_superseded(&h(1)) && idx.is_superseded(&h(2)));
-        // Its save marks turn 1 again (keep 1: only the tips stay).
+        // Its save marks turn 1 again (keep 1: only the tips stay; one restore is not yet a branch point).
         idx.insert(turn(&root, 4, 4, 15, Some(1)));
         assert!(idx.is_superseded(&h(1)) && !idx.is_superseded(&h(4)));
         // Turn 2's prompt is prefilled and saved again.
@@ -2508,6 +2533,63 @@ mod retention_tests {
         assert!(!idx.is_superseded(&h(4)) && !idx.is_superseded(&h(1)), "checkpoints are not chain links: the restored snapshot is still one link back");
         assert_eq!(idx.superseded_len(), 2);
         assert!(idx.by_hash[&h(4)].dominated.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 12-16: an 11.5K-token session opener that a new conversation restored every few minutes was marked as soon as
+    /// any one of them was two turns deep, evicted, and prefilled again by the next.
+    #[test]
+    fn a_snapshot_restored_twice_is_a_branch_point_and_is_never_marked() {
+        let root = unique_root();
+        let mut idx = SnapshotIndex::new(root.clone(), fp(), 1 << 40);
+        idx.keep_chain = Some(1);
+        idx.insert(turn(&root, 1, 1, 10, None)); // the opener
+        idx.touch(&h(1)).unwrap();
+        idx.insert(turn(&root, 2, 2, 20, Some(1)));
+        assert!(idx.is_superseded(&h(1)), "one restore: an ordinary chain link");
+        idx.touch(&h(1)).unwrap(); // a second conversation starts from it
+        idx.insert(turn(&root, 3, 3, 20, Some(1)));
+        idx.insert(turn(&root, 4, 4, 30, Some(3)));
+        assert!(!idx.is_superseded(&h(1)) && idx.is_superseded(&h(3)), "the walk passes a branch point without marking it");
+        // Nor as a checkpoint, nor after it is saved again.
+        let mut again = turn(&root, 5, 5, 40, Some(4));
+        again.dominated = vec![h(1)];
+        idx.insert(again);
+        idx.insert(turn(&root, 1, 6, 10, None));
+        idx.insert(turn(&root, 6, 7, 50, Some(5)));
+        assert!(!idx.is_superseded(&h(1)));
+        // Evicted, it starts over.
+        idx.evict(&h(1), "test");
+        idx.insert(turn(&root, 1, 8, 10, None));
+        idx.insert(turn(&root, 7, 9, 20, Some(1)));
+        assert!(idx.is_superseded(&h(1)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 12-16: superseded snapshots were deleted seconds after being written while 5-hour-idle ones stayed; an hour
+    /// later a prompt sharing 98K+ tokens with that conversation found nothing to restore.
+    #[test]
+    fn a_superseded_snapshot_is_evicted_first_only_after_the_grace_period() {
+        let root = unique_root();
+        let mut idx = SnapshotIndex::new(root.clone(), fp(), 400);
+        idx.keep_chain = Some(1);
+        idx.superseded_grace_s = Some(3600);
+        let now = unix_now();
+        idx.insert(turn(&root, 9, now - 20_000, 50, None)); // idle 5.5 h, never superseded
+        idx.insert(turn(&root, 1, now - 7200, 10, None)); // superseded, idle 2 h
+        idx.insert(turn(&root, 2, now - 60, 20, Some(1))); // superseded, idle 1 min
+        idx.insert(turn(&root, 3, now - 30, 30, Some(2)));
+        assert!(idx.is_superseded(&h(1)) && idx.is_superseded(&h(2)));
+        idx.insert(turn(&root, 4, now, 40, Some(3))); // 500 > 400
+        assert!(!idx.by_hash.contains_key(&h(1)) && idx.by_hash.contains_key(&h(9)), "past the grace period: ahead of the LRU");
+        idx.insert(turn(&root, 5, now, 50, Some(4))); // over again: 2 and 3 are marked but fresh
+        assert!(!idx.by_hash.contains_key(&h(9)), "inside the grace period: the plain LRU order");
+        assert!(idx.by_hash.contains_key(&h(2)) && idx.by_hash.contains_key(&h(3)));
+        // Keep-chain 0 ignores marks already made.
+        idx.superseded_grace_s = Some(0);
+        idx.keep_chain = Some(0);
+        idx.insert(turn(&root, 20, now - 10_000, 5, None));
+        assert!(!idx.by_hash.contains_key(&h(20)) && idx.by_hash.contains_key(&h(2)), "the oldest goes, marked or not");
         let _ = fs::remove_dir_all(&root);
     }
 
