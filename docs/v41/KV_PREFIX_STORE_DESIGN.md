@@ -1515,3 +1515,40 @@ unlink 16K/s at 2.76 MB (~2.3 s per 37K files); create + fsync 2.1-3.5 ms per fi
   job nobody releases. M2 either keeps that contract or refuses writes from finished job ids
   with a monotonic high-water mark of job ids.
 - **Box-2 knob reporting** (4.4) stays M2 work.
+
+## Appendix C: what changed under the design before M2 (2026-12-16)
+
+M1 was rebased onto main `98a34826` (model 1214). The design above was written against the
+10-01 prefill; M2 starts from these differences. None is resolved here.
+
+1. **State is prefix-consistent only at a layer-major window close.** Production runs
+   `V41_LM_PREFILL=1` + `V41_LM_LAYER_OUTER=1`: a window of `V41_LM_ROWS` (4,096) rows runs all
+   its layers before the next window starts, in sub-chunks of `V41_MS_CHUNK_ROWS` (2,048).
+   Between sub-chunks the stores hold layers 0..l of a window, not a prefix.
+   `PrefillJob::checkpoint_ok()` is the only point where rows may be captured. So w1 fires per
+   window (4 chunks of C = 1,024), not per `prefill_job_chunk`; snap points go into
+   `lm_plan_window` as well as `plan_chunk`; K = 8,192 is two windows, which still divides.
+2. **The scheduler-thread cost model (9.3) is stale.** The whole-snapshot save is async now
+   (`AsyncSaver`: capture on the engine thread, hash + write on a writer thread): MEASURED 12-16,
+   capture 340-380 ms for a 150K-token image, 20 ms at 14K. The link is Gen2 (2x10). The write
+   stall bars in 11.1 need re-deriving from a capture of 4 chunks per window.
+3. **Write volume, re-measured.** 12-16, 2 h 45 min at ~130-160K-token conversations: 61 async
+   saves, 9.8 GiB, plus checkpoints: every turn re-writes its whole prefix (412 MiB for 1,143
+   new tokens). At the 100 GiB cap the store holds about a day of that, and the LRU evicts
+   5-6 h-idle conversations.
+4. **Branch points are restored from.** 12-16: a 138K prompt shared 98K+ tokens with an
+   hour-old conversation but matched neither surviving tip; and one 11.5K-token session opener
+   is restored by a new conversation every few minutes. Both are served by chunks + waypoints
+   without any rule; the interim whole-snapshot store needed a grace period and a branch-point
+   exemption (`V41_SNAPSHOT_SUPERSEDED_GRACE_S`, `SnapshotIndex::restores`).
+5. **The knob hash cannot come from the launch env** (see `kvstore/knobs.rs`, "Known gaps"):
+   most numerics knobs are LIVE and set through the knob file. A job must hash the values it
+   resolved.
+6. **Box-2 residency now changes which box computes a prefill row** (`V41_PREFILL_COLD_B1`,
+   production). Decision 6's "bitwise at a matched chunk partition" holds only with that off or
+   with residency pinned; the M0 null must be measured as deployed.
+7. **The prefill VRAM loan** (10-11) lends dGPU memory to a long job; a restore's staging and
+   the side replay's ring copy must fit inside or outside it explicitly.
+8. **Three knob registries** exist (server `knobs.rs`, kernels `knobs.rs`, box 2's table in
+   `het/remote_experts.rs`); the literal scan covers all three (528 entries, 12-16).
+

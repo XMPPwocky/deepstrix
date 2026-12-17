@@ -41,7 +41,19 @@
 //!   `V41_B2_FAST_CHAIN`, ...), hashed from the hub's environment, which need
 //!   not be box 2's.
 //!
-//! M2 closes both: a job hashes the values it resolved (with
+//! - (12-16) LIVE knobs set through the hub's knob file
+//!   (`/dev/shm/deepstrix-knobs.txt`): most numerics knobs in production are
+//!   set there, not in the launch env, and can change between two jobs.
+//!
+//! One premise above no longer holds in production (12-16): with
+//! `V41_PREFILL_COLD_B1` on, a pick that is cold on box 2 is computed on box 1,
+//! so box-2 RESIDENCY decides which device computes a prefill row. Box-2
+//! residency is state, not a knob: no hash can cover it. The exactness gates
+//! must therefore treat a resume as bitwise only in a configuration that does
+//! not depend on residency (design decision 6), and M0 must measure the
+//! residency null with `V41_PREFILL_COLD_B1` as deployed.
+//!
+//! M2 closes the three knob gaps: a job hashes the values it resolved (with
 //! [`knob_hash_with`]) and passes them per write (`ChunkWriteReq::knob_hash`,
 //! `TailWriteReq::knob_hash`), and box 2 reports its own (e.g. in HELLO).
 //!
@@ -464,7 +476,7 @@ pub const KNOBS: &[(&str, Class, &str)] = &[
     ("V41_PAGER_COALESCE_CHECK", P, "byte-compare of coalesced reads; logs only"),
     ("V41_PAGER_DBG", P, "pager debug logging"),
     ("V41_PAGER_DECODE_FRAC", N, "box-1 pool split sets hot-set capacity (ownership, MoE box split)"),
-    ("V41_PAGER_GPU_REPACK", P, "box-1 MXFP4 byte repack on GPU vs CPU; byte permutation, same bytes"),
+    ("V41_PAGER_GPU_REPACK", N, "box-1 MXFP4 byte repack on GPU vs CPU: same bytes, but it gates the late-read path, so it moves which box computes a cold prefill pick"),
     ("V41_PAGER_MISS_PAR", P, "box-1 concurrent miss reads; IO only"),
     ("V41_PAGER_MISS_THREADS", P, "box-1 miss read threads; IO only"),
     ("V41_PAGER_NOGRAPH", P, "single-token decode pager staging (forward_layer)"),
@@ -556,7 +568,9 @@ pub const KNOBS: &[(&str, Class, &str)] = &[
     ("V41_SMALL_B_DENSE_MAX", N, "dp4a/WMMA crossover for small-b dense projections"),
     ("V41_SNAPSHOT_ASYNC_MAX_IMAGE_MB", P, "async snapshot save size bound"),
     ("V41_SNAPSHOT_ASYNC_MAX_MB", P, "async snapshot save memory cap"),
+    ("V41_SNAPSHOT_KEEP_CHAIN", P, "old snapshot store: chain links kept out of the superseded set; eviction order only"),
     ("V41_SNAPSHOT_SAVE_ASYNC", P, "prompt snapshot written off the TTFT path; same captured bytes"),
+    ("V41_SNAPSHOT_SUPERSEDED_GRACE_S", P, "old snapshot store: idle time before a superseded snapshot is evicted first; eviction order only"),
     ("V41_SPARSE_REMAP_SYNC", N, "sync against shared remap race (wrong expert weights)"),
     ("V41_SPARSE_VERIFY_RESIDENCY", N, "=0 reverts sparse residency path (MoE path, residency box split)"),
     ("V41_SUB", P, "substitution / cache prior mode: decode (Arena) rows only (design E2)"),
